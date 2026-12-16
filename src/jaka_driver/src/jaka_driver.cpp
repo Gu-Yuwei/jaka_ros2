@@ -48,6 +48,7 @@
 
 #include <string>
 #include <map>
+#include <algorithm>
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -83,6 +84,8 @@ map<int, string>mapErr = {
 std::string robot_ip = "10.5.5.100";
 std::atomic<bool> sdk_logged_in{false};
 std::mutex session_mutex;
+bool light_topic = false;  // Fixed at startup.
+int login_frame_id = -1;  // Protected by session_mutex.
 
 // Declare publishers
 rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr tool_position_pub;
@@ -1115,31 +1118,24 @@ void tool_position_callback(const rclcpp::Publisher<geometry_msgs::msg::TwistSta
 
     geometry_msgs::msg::TwistStamped  tool_position;
     CartesianPose tcp_position;
-    RotMatrix rot;
-    Rpy rpy;
     if (robot.get_tcp_position(&tcp_position) != 0)
     {
         RCLCPP_ERROR(rclcpp::get_logger("tool_position_callback"), "Failed to get TCP position!");
         return;
     }
 
+    tool_position.header.stamp = rclcpp::Clock().now();
     tool_position.twist.linear.x = tcp_position.tran.x;
     tool_position.twist.linear.y = tcp_position.tran.y;
     tool_position.twist.linear.z = tcp_position.tran.z;
-    rpy.rx = tcp_position.rpy.rx;
-    rpy.ry = tcp_position.rpy.ry;
-    rpy.rz = tcp_position.rpy.rz;
+    tool_position.twist.angular.x = tcp_position.rpy.rx / PI * 180;
+    tool_position.twist.angular.y = tcp_position.rpy.ry / PI * 180;
+    tool_position.twist.angular.z = tcp_position.rpy.rz / PI * 180;
 
-    robot.rpy_to_rot_matrix(&rpy, &rot);
-
-    tool_position.twist.angular.x = (rpy.rx )/PI*180;
-    tool_position.twist.angular.y = (rpy.ry )/PI*180;
-    tool_position.twist.angular.z = (rpy.rz )/PI*180;
-    
-    tool_position.header.stamp = rclcpp::Clock().now();
-
-    int user_frame_id = -1;
-    if (robot.get_user_frame_id(&user_frame_id) == 0) {
+    int user_frame_id = login_frame_id;
+    if (!light_topic && robot.get_user_frame_id(&user_frame_id) != 0)
+        user_frame_id = -1;
+    if (user_frame_id >= 0) {
         tool_position.header.frame_id =
             "jaka_user_frame_" + std::to_string(user_frame_id);
     }
@@ -1150,25 +1146,18 @@ void tool_position_callback(const rclcpp::Publisher<geometry_msgs::msg::TwistSta
 void joint_position_callback(const rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr& joint_position_pub)
 {
     sensor_msgs::msg::JointState joint_position;
-    // RobotStatus robotstatus;
     JointValue joint_pos;
-    // robot.get_robot_status(&robotstatus);
     if (robot.get_joint_position(&joint_pos) != 0)
     {
         RCLCPP_ERROR(rclcpp::get_logger("joint_position_callback"), "Failed to get joint position!");
         return;
     }
-    
+    joint_position.header.stamp = rclcpp::Clock().now();
     for (int i = 0; i < 6; i++)
     {
-        // joint_position.position.push_back(robotstatus.joint_position[i]);
-        // int j = i + 1;
-        // joint_position.name.push_back("joint_" + to_string(j));
-
-        joint_position.position.push_back(joint_pos.jVal[i]); 
+        joint_position.position.push_back(joint_pos.jVal[i]);
         joint_position.name.push_back("joint_" + to_string(i + 1));
     }
-    joint_position.header.stamp = rclcpp::Clock().now();
     joint_position_pub->publish(joint_position);
 }
 
@@ -1271,16 +1260,14 @@ void stop_jog_callback()
     jog_count_temp.store(jog_count.load());
 }
 
-void login_callback(
-    const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response)
+void login_sdk(std_srvs::srv::Trigger::Response &response)
 {
     std::lock_guard<std::mutex> lock(session_mutex);
 
     if (sdk_logged_in.load())
     {
-        response->success = true;
-        response->message = "SDK is already logged in";
+        response.success = true;
+        response.message = "SDK is already logged in";
         return;
     }
 
@@ -1288,19 +1275,27 @@ void login_callback(
 
     if (ret == 0)
     {
+        if (light_topic && robot.get_user_frame_id(&login_frame_id) != 0) {
+            login_frame_id = -1;
+            RCLCPP_WARN(rclcpp::get_logger("jaka_driver"), "TCP frame_id unavailable until next login");
+        }
         sdk_logged_in.store(true);
 
-        robot.set_status_data_update_time_interval(100);
-        robot.set_block_wait_timeout(120);
-
-        response->success = true;
-        response->message = "login_in has been executed";
+        response.success = true;
+        response.message = "login_in has been executed";
     }
     else
     {
-        response->success = false;
-        response->message = "error occurred:" + mapErr[ret];
+        response.success = false;
+        response.message = "error occurred:" + mapErr[ret];
     }
+}
+
+void login_callback(
+    const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+    std::shared_ptr<std_srvs::srv::Trigger::Response> response)
+{
+    login_sdk(*response);
 }
 
 void power_on_callback(
@@ -1459,7 +1454,7 @@ void logout_callback(
     }
 }
 
-void get_conn_scoket_state(){
+void publish_telemetry(chrono::milliseconds period){
 	JointValue temp_joints;
 
     while (rclcpp::ok())
@@ -1470,34 +1465,32 @@ void get_conn_scoket_state(){
             continue;
         }
 
-        int ret;
+        const auto start = chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(session_mutex);
-
             if (!sdk_logged_in.load())
-            {
                 continue;
-            }
 
-            ret = robot.get_joint_position(&temp_joints);
-
-            if(ret==0)
-            {
+            if (light_topic) {
                 tool_position_callback(tool_position_pub);
                 joint_position_callback(joint_position_pub);
-                robot_states_callback(robot_state_pub);
-            
+            } else {
+                const int ret = robot.get_joint_position(&temp_joints);
+                if (ret == 0) {
+                    tool_position_callback(tool_position_pub);
+                    joint_position_callback(joint_position_pub);
+                    robot_states_callback(robot_state_pub);
+                } else {
+                    RCLCPP_ERROR(rclcpp::get_logger("jaka_driver"), "Joint probe failed, rc=%d", ret);
+                }
             }
         }
 
-        if (ret)
-        {
-            RCLCPP_ERROR(rclcpp::get_logger("get_conn_socket_state"), 
-                         "Connection error or get_joint_position failed, error_code: %d, error: %s", ret, mapErr[ret].c_str());
-        }
-
-        rclcpp::sleep_for(chrono::milliseconds(100)); 
-    }    
+        if (light_topic)
+            std::this_thread::sleep_until(std::max(start + period, chrono::steady_clock::now() + chrono::milliseconds(1)));
+        else
+            rclcpp::sleep_for(chrono::milliseconds(100));
+    }
 }
 
 int main(int argc, char *argv[])
@@ -1568,7 +1561,12 @@ int main(int argc, char *argv[])
     // Joint status information reporting
     joint_position_pub = node->create_publisher<sensor_msgs::msg::JointState>("/jaka_driver/joint_position", 10);
     // Report robot event status information
-    robot_state_pub = node->create_publisher<jaka_msgs::msg::RobotMsg>("/jaka_driver/robot_states", 10);
+    light_topic = node->declare_parameter<bool>("light_topic", false);
+    const auto period = node->declare_parameter<int>("tcp_period_ms", 25);
+    if (light_topic && (period < 1 || period > 1000))
+        throw std::invalid_argument("tcp_period_ms must be 1..1000");
+    if (!light_topic)
+        robot_state_pub = node->create_publisher<jaka_msgs::msg::RobotMsg>("/jaka_driver/robot_states", 10);
     
     // Automatically stop robot jog and motion
     auto stop_jog = node->create_wall_timer(chrono::seconds(3), stop_jog_callback, sdk_callback_group);
@@ -1581,8 +1579,17 @@ int main(int argc, char *argv[])
     auto power_off_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/power_off", &power_off_callback, rmw_qos_profile_services_default, sdk_callback_group);
     auto logout_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/logout", &logout_callback, rmw_qos_profile_services_default, sdk_callback_group);
 
-    // Monitor network connection status
-    thread conn_state_thread(get_conn_scoket_state);
+    if (node->declare_parameter<bool>("auto_login", true)) {
+        std_srvs::srv::Trigger::Response result;
+        login_sdk(result);
+        if (!result.success)
+            RCLCPP_WARN(node->get_logger(), "Login failed. Retry via /jaka_driver/login");
+        else
+            RCLCPP_INFO(node->get_logger(), "SDK login successful");
+    }
+    if (light_topic)
+        RCLCPP_INFO(node->get_logger(), "TCP + joint only, target period %d ms", static_cast<int>(period));
+    thread conn_state_thread(publish_telemetry, chrono::milliseconds(period));
 
     RCLCPP_INFO(rclcpp::get_logger("rclcpp"), "start");
 

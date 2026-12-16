@@ -1,3 +1,22 @@
+# Improved Features
+
+## Auto Login
+
+**Startup and telemetry** — By default, the driver logs in automatically and publishes all status topics without powering on or enabling the robot. Set `auto_login:=false` to log in manually.
+
+## Light Topic Mode
+
+To reduce the latency of core topics, you can enable light topic mode.
+
+```bash
+ros2 launch jaka_driver robot_start.launch.py ip:=<your-robot-ip> light_topic:=true
+```
+
+With `light_topic:=true`, the driver reads the TCP pose and joint positions in sequence, publishing each as soon as it is available. The default target is **40 Hz** (`tcp_period_ms:=25`). This mode omits `/jaka_driver/robot_states` and caches the user frame ID at login. Log out and back in after switching user frames.
+
+---
+---
+
 # jaka_ros2 Package
 
 This project contains the source code for the **Jaka Robot Driver Package** in **ROS2** with **SDK version 2.2.2**. 
