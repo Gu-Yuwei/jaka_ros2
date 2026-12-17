@@ -100,6 +100,14 @@ target_link_libraries(moveit_server ${LIBRARY_DIR}/libjakaAPI.so)
 target_link_libraries(moveit_test ${LIBRARY_DIR}/libjakaAPI.so)
 
 # Install executables
+# Keep the SDK private to this package, including in merged installs.
+set_target_properties(moveit_server moveit_test PROPERTIES
+  INSTALL_RPATH "$ORIGIN"
+)
+install(FILES "${LIBRARY_DIR}/libjakaAPI.so"
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 install(TARGETS
   moveit_server
   moveit_test

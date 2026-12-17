@@ -113,6 +113,14 @@ target_link_libraries(sdk_test ${LIBRARY_DIR}/libjakaAPI.so)
 target_link_libraries(client ${LIBRARY_DIR}/libjakaAPI.so)
 target_link_libraries(servoj_demo ${LIBRARY_DIR}/libjakaAPI.so)
 
+# Keep the SDK private to this package, including in merged installs.
+set_target_properties(jaka_driver sdk_test client servoj_demo PROPERTIES
+  INSTALL_RPATH "$ORIGIN"
+)
+install(FILES "${LIBRARY_DIR}/libjakaAPI.so"
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 # Install executables
 install(TARGETS
   jaka_driver
