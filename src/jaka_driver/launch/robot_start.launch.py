@@ -8,7 +8,7 @@ def generate_launch_description():
     defaults = {
         'auto_login': True,
         'light_topic': False,
-        'tcp_period_ms': 25,
+        'tcp_period_ms': 50,
     }
     params = {key: ParameterValue(LaunchConfiguration(key), value_type=type(value))
               for key, value in defaults.items()}

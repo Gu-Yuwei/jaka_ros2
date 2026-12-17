@@ -1562,7 +1562,7 @@ int main(int argc, char *argv[])
     joint_position_pub = node->create_publisher<sensor_msgs::msg::JointState>("/jaka_driver/joint_position", 10);
     // Report robot event status information
     light_topic = node->declare_parameter<bool>("light_topic", false);
-    const auto period = node->declare_parameter<int>("tcp_period_ms", 25);
+    const auto period = node->declare_parameter<int>("tcp_period_ms", 50);
     if (light_topic && (period < 1 || period > 1000))
         throw std::invalid_argument("tcp_period_ms must be 1..1000");
     if (!light_topic)

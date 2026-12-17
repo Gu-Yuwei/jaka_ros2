@@ -12,7 +12,7 @@ To reduce the latency of core topics, you can enable light topic mode.
 ros2 launch jaka_driver robot_start.launch.py ip:=<your-robot-ip> light_topic:=true
 ```
 
-With `light_topic:=true`, the driver reads the TCP pose and joint positions in sequence, publishing each as soon as it is available. The default target is **40 Hz** (`tcp_period_ms:=25`). This mode omits `/jaka_driver/robot_states` and caches the user frame ID at login. Log out and back in after switching user frames.
+With `light_topic:=true`, the driver reads the TCP pose and joint positions in sequence, publishing each as soon as it is available. The default target is **20 Hz** (`tcp_period_ms:=50`). This mode omits `/jaka_driver/robot_states` and caches the user frame ID at login. Log out and back in after switching user frames.
 
 ---
 ---
