@@ -25,21 +25,28 @@ void ready(JAKAZuRobot &robot, bool before_start) {
   MotionStatus motion{};
   checked(robot.get_robot_status_simple(&status), "get_robot_status_simple");
   checked(robot.get_motion_status(&motion), "get_motion_status");
-  if (status.errcode || status.enabled != 1 || status.powered_on != 1 || motion.paused ||
+  if (status.errcode || status.enabled != 1 || status.powered_on != 1 ||
       motion.isOnLimit || motion.isInEstop || motion.isInCollision)
     throw Failure(Result::PATH_TOLERANCE_VIOLATED,
                   "Controller not ready, error=" + std::to_string(status.errcode) + " enabled=" +
                       std::to_string(status.enabled) + " powered=" + std::to_string(status.powered_on) +
-                      " paused=" + std::to_string(motion.paused) + " limit=" +
-                      std::to_string(motion.isOnLimit) + " estop=" + std::to_string(motion.isInEstop) +
-                      " collision=" + std::to_string(motion.isInCollision));
+                      " limit=" + std::to_string(motion.isOnLimit) + " estop=" +
+                      std::to_string(motion.isInEstop) + " collision=" + std::to_string(motion.isInCollision));
+  // The bundled TCP SDK leaves MotionStatus::paused uninitialized. Query
+  // the job state explicitly, both before servo enable and during streaming.
+  ProgramState program = PROGRAM_PAUSED;
+  checked(robot.get_program_state(&program), "get_program_state");
+  if (program != PROGRAM_IDLE) {
+    const char *state = program == PROGRAM_PAUSED ? "paused" :
+                        program == PROGRAM_RUNNING ? "running" : "unknown";
+    throw Failure(before_start ? Result::INVALID_GOAL : Result::PATH_TOLERANCE_VIOLATED,
+                  std::string("Controller program must be idle, program_state=") + state);
+  }
   if (before_start) {
     BOOL servo = FALSE, drag = FALSE;
-    ProgramState program{};
     checked(robot.is_in_servomove(&servo), "is_in_servomove");
     checked(robot.is_in_drag_mode(&drag), "is_in_drag_mode");
-    checked(robot.get_program_state(&program), "get_program_state");
-    if (servo || drag || program != PROGRAM_IDLE || !motion.inpos || motion.queue || motion.active_queue)
+    if (servo || drag || !motion.inpos || motion.queue || motion.active_queue)
       throw Failure(Result::INVALID_GOAL, "Controller must be idle, in position and out of servo mode");
   }
 }

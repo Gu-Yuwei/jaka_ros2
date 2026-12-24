@@ -21,7 +21,7 @@ ros2 topic echo /jaka_driver/joint_position --once
 
 **2. Send the goal.** This example moves J1 from 0 to 0.010 rad in 1 s, passing 0.005 rad at 0.5 s. J2–J6 stay fixed.
 
-> **This command can move the robot.** Replace all three points with your verified trajectory. The driver uses [A5 joint limits](src/jaka_description/urdf/jaka_a5.urdf) and defaults to 0.8 rad/s and 1.6 rad/s² per joint.
+> **This command can move the robot.** Replace all three points with your verified trajectory. The driver uses [A5 joint limits](src/jaka_description/urdf/jaka_a5.urdf) and defaults to 0.8 rad/s and 1.6 $rad/s^2$ per joint.
 
 ```bash
 ros2 action send_goal /jaka_driver/follow_joint_trajectory \
