@@ -20,18 +20,27 @@ void checked(int rc, const char *operation) {
                   std::string(operation) + " failed with SDK code " + std::to_string(rc));
 }
 
-void ready(JAKAZuRobot &robot, bool before_start) {
+void check_controller(JAKAZuRobot &robot) {
   RobotStatus_simple status{};
-  MotionStatus motion{};
   checked(robot.get_robot_status_simple(&status), "get_robot_status_simple");
-  checked(robot.get_motion_status(&motion), "get_motion_status");
-  if (status.errcode || status.enabled != 1 || status.powered_on != 1 ||
-      motion.isOnLimit || motion.isInEstop || motion.isInCollision)
+  if (status.errcode || status.enabled != 1 || status.powered_on != 1)
     throw Failure(Result::PATH_TOLERANCE_VIOLATED,
                   "Controller not ready, error=" + std::to_string(status.errcode) + " enabled=" +
-                      std::to_string(status.enabled) + " powered=" + std::to_string(status.powered_on) +
-                      " limit=" + std::to_string(motion.isOnLimit) + " estop=" +
+                      std::to_string(status.enabled) + " powered=" + std::to_string(status.powered_on));
+}
+
+void check_motion(JAKAZuRobot &robot, bool before_start) {
+  MotionStatus motion{};
+  checked(robot.get_motion_status(&motion), "get_motion_status");
+  if (motion.isOnLimit || motion.isInEstop || motion.isInCollision)
+    throw Failure(Result::PATH_TOLERANCE_VIOLATED,
+                  "Controller not ready, limit=" + std::to_string(motion.isOnLimit) + " estop=" +
                       std::to_string(motion.isInEstop) + " collision=" + std::to_string(motion.isInCollision));
+  if (before_start && (!motion.inpos || motion.queue || motion.active_queue))
+    throw Failure(Result::INVALID_GOAL, "Controller must be idle, in position and have an empty queue");
+}
+
+void check_program(JAKAZuRobot &robot, bool before_start) {
   // The bundled TCP SDK leaves MotionStatus::paused uninitialized. Query
   // the job state explicitly, both before servo enable and during streaming.
   ProgramState program = PROGRAM_PAUSED;
@@ -42,12 +51,18 @@ void ready(JAKAZuRobot &robot, bool before_start) {
     throw Failure(before_start ? Result::INVALID_GOAL : Result::PATH_TOLERANCE_VIOLATED,
                   std::string("Controller program must be idle, program_state=") + state);
   }
+}
+
+void ready(JAKAZuRobot &robot, bool before_start) {
+  check_controller(robot);
+  check_motion(robot, before_start);
+  check_program(robot, before_start);
   if (before_start) {
     BOOL servo = FALSE, drag = FALSE;
     checked(robot.is_in_servomove(&servo), "is_in_servomove");
     checked(robot.is_in_drag_mode(&drag), "is_in_drag_mode");
-    if (servo || drag || !motion.inpos || motion.queue || motion.active_queue)
-      throw Failure(Result::INVALID_GOAL, "Controller must be idle, in position and out of servo mode");
+    if (servo || drag)
+      throw Failure(Result::INVALID_GOAL, "Controller must be idle and out of servo and drag modes");
   }
 }
 
@@ -181,34 +196,42 @@ void TrajectoryServer::feedback(const std::shared_ptr<Handle> &handle, size_t in
 
 void TrajectoryServer::execute(const std::shared_ptr<Handle> &handle, bool &servo) {
   auto &robot = session_.robot;
-  // Use a monotonic timeline after translating the ROS header stamp once.
-  while (Clock::now() + 100ms < scheduled_) {
-    check_stop(handle);
-    std::this_thread::sleep_for(4ms);
-  }
+  const auto wait_until = [&](Clock::time_point due) {
+    while (Clock::now() < due) {
+      check_stop(handle);
+      std::this_thread::sleep_until(std::min(due, Clock::now() + 4ms));
+    }
+  };
+  const bool scheduled = scheduled_ != Clock::time_point{};
+  if (scheduled) wait_until(scheduled_ - 100ms);
   {
     std::lock_guard<std::mutex> lock(session_.sdk_mutex);
     check_stop(handle);
     ready(robot, true);
     check_start(profile_, limits_, read_actual(robot));
     check_stop(handle);
-    if (scheduled_ != Clock::time_point{} && Clock::now() >= scheduled_)
+    if (scheduled && Clock::now() >= scheduled_)
       throw Failure(Result::OLD_HEADER_TIMESTAMP, "Missed scheduled start before servo enable");
     session_.streaming = true;
     servo = true;  // Even a failed enable may have reached the controller.
     checked(robot.servo_move_enable(TRUE), "servo_move_enable");
   }
-  const auto start_time = scheduled_ == Clock::time_point{} ? Clock::now() : scheduled_;
+  // Run the post-enable checks before the first dispatch slot. A scheduled
+  // goal keeps its absolute start even if these SDK calls run late.
+  if (scheduled) wait_until(scheduled_ - 2 * tick);
+  {
+    std::lock_guard<std::mutex> lock(session_.sdk_mutex);
+    check_stop(handle);
+    ready(robot, false);
+  }
+  auto start_time = scheduled_;
   const auto last = profile_.samples.size() - 1;
-  const auto deadline = start_time + tick * static_cast<int64_t>(last) + profile_.settle;
+  const auto time_limit = tick * static_cast<int64_t>(last) + profile_.settle;
   size_t settled = 0;
   Joints previous{};
   for (int64_t i = 0;; ++i) {
-    const auto due = start_time + tick * i;
-    while (Clock::now() < due) {
-      check_stop(handle);
-      std::this_thread::sleep_until(std::min(due, Clock::now() + 4ms));
-    }
+    auto due = start_time + tick * i;
+    wait_until(due);
     const size_t index = std::min(static_cast<size_t>(i), last);
     const bool measure = i % 5 == 0 || index == last;
     Joints actual{};
@@ -218,11 +241,13 @@ void TrajectoryServer::execute(const std::shared_ptr<Handle> &handle, bool &serv
       std::lock_guard<std::mutex> lock(session_.sdk_mutex);
       check_stop(handle);
       if (measure) {
-        ready(robot, false);
         actual = read_actual(robot);
         measured = Clock::now();
         stamp = node_.now();
-        if (i == 0) check_start(profile_, limits_, actual);
+        if (i == 0) {
+          check_start(profile_, limits_, actual);
+          if (!scheduled) start_time = due = measured;
+        }
         bool at_goal = true;
         for (size_t j = 0; j < 6; ++j) {
           const double error = std::abs(actual[j] - profile_.samples[index][j]);
@@ -233,20 +258,36 @@ void TrajectoryServer::execute(const std::shared_ptr<Handle> &handle, bool &serv
         }
         previous = actual;
         if (index == last) {
-          if (measured > deadline)
+          if (measured - start_time > time_limit)
             throw Failure(Result::GOAL_TOLERANCE_VIOLATED, "Final feedback did not settle in time");
           settled = at_goal ? settled + 1 : 0;
         }
       }
       check_stop(handle);
-      if (Clock::now() - due > 4ms)
-        throw Failure(i == 0 ? Result::OLD_HEADER_TIMESTAMP : Result::PATH_TOLERANCE_VIOLATED,
-                      "Missed servo deadline at tick " + std::to_string(i));
       if (settled < 3) {
         JointValue target{};
         const auto &q = profile_.samples[std::min(index + 1, last)];
         std::copy(q.begin(), q.end(), target.jVal);
+        const auto late = Clock::now() - due;
+        if (late > 4ms)
+          throw Failure(i == 0 && scheduled ? Result::OLD_HEADER_TIMESTAMP : Result::PATH_TOLERANCE_VIOLATED,
+                        "Missed servo deadline at tick " + std::to_string(i) + ", late by " +
+                            std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(late).count()) +
+                            " us (limit 4000 us)");
         checked(robot.servo_j(&target, MoveMode::ABS, 1), "servo_j");
+      }
+      // Keep the same 40 ms status cycle during motion and final hold.
+      // Joint feedback still runs every 8 ms at the goal. Only combine
+      // all status calls once no further servo command is due.
+      check_stop(handle);
+      if (settled >= 3) {
+        ready(robot, false);
+      } else {
+        switch (i % 5) {
+          case 1: check_controller(robot); break;
+          case 2: check_motion(robot, false); break;
+          case 3: check_program(robot, false); break;
+        }
       }
     }
     if (measure) feedback(handle, index, actual, measured - start_time, stamp);
