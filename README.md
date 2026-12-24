@@ -4,6 +4,8 @@
 
 Send the **entire trajectory in one goal**. The driver samples it every 8 ms and calls `servo_j(ABS)`.
 
+The action checks three fresh frames on TCP **10000** before enabling servo. During execution the 8 ms loop only sends SDK commands. A separate receiver checks controller flags and tracking error. A disconnect, missing field or 40 ms gap aborts the goal. Reconnecting never resumes a goal.
+
 | Goal field | What to send |
 | --- | --- |
 | `trajectory.joint_names` | All six names, `joint_1` through `joint_6`, each once. Use this order for every array. |
@@ -43,19 +45,25 @@ trajectory:
 
 **3. Check the result.** `--feedback` shows `desired`, `actual` and `error`. Look for `SUCCEEDED` and `error_code: 0`. For rejected goals, check the driver log. For aborted goals, read `error_string`.
 
-## Auto Login
+## Measured feedback
 
-**Startup and telemetry** — By default, the driver logs in automatically and publishes all status topics without powering on or enabling the robot. Set `auto_login:=false` to log in manually.
+The driver logs in automatically and opens one read-only connection to TCP **10000**. Set `auto_login:=false` for manual login. Login leaves robot power, enable state and controller push settings unchanged.
 
-## Light Topic Mode
+| Topic under `/jaka_driver/` | Source and units |
+| --- | --- |
+| `joint_position` | `joint_actual_position` converted to radians in `joint_1` to `joint_6` order |
+| `tool_position` | `actual_position` in mm and RPY degrees, with `jaka_user_frame_<current_user_id>` |
+| `robot_states` | Controller flags from the same stream, full mode only |
 
-To reduce the latency of core topics, you can enable light topic mode.
+Both position topics share the host receive timestamp and continue during trajectories. They pause when power is off or no fresh frames arrive. Action feedback uses the same measured joints.
+
+Full mode targets 10 Hz. Light mode publishes only joint and TCP positions with a default period of 20 ms (target 50 Hz). Override `tcp_period_ms` to change the light-mode topic period independently of the controller push rate.
 
 ```bash
 ros2 launch jaka_driver robot_start.launch.py ip:=<your-robot-ip> light_topic:=true
 ```
 
-With `light_topic:=true`, the driver reads the TCP pose and joint positions in sequence, publishing each as soon as it is available. The default target is **20 Hz** (`tcp_period_ms:=50`). This mode omits `/jaka_driver/robot_states` and caches the user frame ID at login. Log out and back in after switching user frames.
+Keep the [port 10000 fields](https://www.jaka.com/docs/documents/TCPIP172/en/tcpip.html) above plus `inpos`, `powered_on`, `enabled`, `emergency_stop`, `protective_stop`, `on_soft_limit`, `drag_status`, `paused`, `interp_state` and `errcode` enabled. Verify complete frames arrive less than 40 ms apart before running a trajectory.
 
 ---
 ---
@@ -84,6 +92,7 @@ git clone git@github.com:JAKARobotics/jaka_ros2.git
 ### 2. Build the packages
 ```bash
 cd <path-to-where-the-repository-is-cloned>/jaka_ros2
+sudo apt install nlohmann-json3-dev
 colcon build --symlink-install
 ```
 

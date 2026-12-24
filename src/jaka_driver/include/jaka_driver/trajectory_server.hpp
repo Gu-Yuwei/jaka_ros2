@@ -1,10 +1,9 @@
 #pragma once
 
 #include "jaka_driver/JAKAZuRobot.h"
-#include "jaka_driver/trajectory.hpp"
+#include "jaka_driver/controller_status.hpp"
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
-#include <sensor_msgs/msg/joint_state.hpp>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -20,7 +19,6 @@ struct Session {
   std::atomic<int> &jog_count;
   std::mutex command;
   std::atomic<bool> active{false};
-  bool streaming = false;  // Guarded by sdk_mutex. Keep telemetry during scheduled waits.
   std::atomic<uint64_t> stops{0};
 
   Session(JAKAZuRobot &r, std::atomic<bool> &login, std::mutex &mutex, std::atomic<int> &jog)
@@ -51,10 +49,10 @@ struct Session {
 class TrajectoryServer {
  public:
   using Handle = rclcpp_action::ServerGoalHandle<Follow>;
-  using JointPublisher = rclcpp::Publisher<sensor_msgs::msg::JointState>;
-  TrajectoryServer(rclcpp::Node &node, Session &session, JointPublisher::SharedPtr joints);
+  TrajectoryServer(rclcpp::Node &node, Session &session, ControllerStatus &status);
   ~TrajectoryServer();
   void shutdown();
+  void publish_feedback(const ControllerFrame &frame);
 
  private:
   using Clock = std::chrono::steady_clock;
@@ -62,13 +60,14 @@ class TrajectoryServer {
   void start(const std::shared_ptr<Handle> &handle);
   void run(const std::shared_ptr<Handle> &handle);
   void execute(const std::shared_ptr<Handle> &handle, bool &servo);
-  void feedback(const std::shared_ptr<Handle> &handle, size_t index, const Joints &actual,
-                Clock::duration elapsed, const rclcpp::Time &stamp);
   void check_stop(const std::shared_ptr<Handle> &handle) const;
 
   rclcpp::Node &node_;
   Session &session_;
-  JointPublisher::SharedPtr joints_;
+  ControllerStatus &status_;
+  std::mutex feedback_mutex_;
+  std::shared_ptr<Handle> feedback_handle_;
+  Clock::time_point feedback_start_{}, feedback_due_{};
   Limits limits_;
   Profile profile_;
   Clock::time_point scheduled_{};

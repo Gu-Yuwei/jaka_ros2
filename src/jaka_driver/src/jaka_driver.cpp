@@ -54,7 +54,6 @@
 #include <cmath>
 using namespace std;
 
-const double PI = 3.1415926;
 //Define variable: the direction that was sent down the last time the jog was called
 std::atomic<int> jog_index_last = -1; 
 //Define variable: number of calls to jog
@@ -84,7 +83,7 @@ std::atomic<bool> sdk_logged_in{false};
 std::mutex session_mutex;
 jaka_driver::Session sdk_session(robot, sdk_logged_in, session_mutex, jog_count);
 bool light_topic = false;  // Fixed at startup.
-int login_frame_id = -1;  // Protected by session_mutex.
+jaka_driver::ControllerStatus controller_status;
 
 // Declare publishers
 rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr tool_position_pub;
@@ -1107,136 +1106,46 @@ bool disable_force_control_callback(
     return true;
 }
 
-void tool_position_callback(const rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr& tool_position_pub)
+void publish_positions(const jaka_driver::ControllerFrame &frame)
 {
-    // Check if publisher is valid
-    if (!tool_position_pub)
-    {
-        RCLCPP_ERROR(rclcpp::get_logger("tool_position_callback"), "Publisher is not initialized!");
-        return;
-    }
+    // Powered-off controllers can send placeholder all-zero joint angles.
+    if (!frame.powered) return;
 
-    geometry_msgs::msg::TwistStamped  tool_position;
-    CartesianPose tcp_position;
-    if (robot.get_tcp_position(&tcp_position) != 0)
-    {
-        RCLCPP_ERROR(rclcpp::get_logger("tool_position_callback"), "Failed to get TCP position!");
-        return;
-    }
+    sensor_msgs::msg::JointState joints;
+    joints.header.stamp = rclcpp::Time(frame.stamp_ns);
+    joints.name = {"joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"};
+    joints.position.assign(frame.joints.begin(), frame.joints.end());
 
-    tool_position.header.stamp = rclcpp::Clock().now();
-    tool_position.twist.linear.x = tcp_position.tran.x;
-    tool_position.twist.linear.y = tcp_position.tran.y;
-    tool_position.twist.linear.z = tcp_position.tran.z;
-    tool_position.twist.angular.x = tcp_position.rpy.rx / PI * 180;
-    tool_position.twist.angular.y = tcp_position.rpy.ry / PI * 180;
-    tool_position.twist.angular.z = tcp_position.rpy.rz / PI * 180;
-
-    int user_frame_id = login_frame_id;
-    if (!light_topic && robot.get_user_frame_id(&user_frame_id) != 0)
-        user_frame_id = -1;
-    if (user_frame_id >= 0) {
-        tool_position.header.frame_id =
-            "jaka_user_frame_" + std::to_string(user_frame_id);
-    }
-
-    tool_position_pub->publish(tool_position);
+    geometry_msgs::msg::TwistStamped tcp;
+    tcp.header.stamp = joints.header.stamp;
+    tcp.header.frame_id = "jaka_user_frame_" + std::to_string(frame.user_id);
+    tcp.twist.linear.x = frame.tcp[0];
+    tcp.twist.linear.y = frame.tcp[1];
+    tcp.twist.linear.z = frame.tcp[2];
+    tcp.twist.angular.x = frame.tcp[3];
+    tcp.twist.angular.y = frame.tcp[4];
+    tcp.twist.angular.z = frame.tcp[5];
+    joint_position_pub->publish(joints);
+    tool_position_pub->publish(tcp);
 }
 
-void joint_position_callback(const rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr& joint_position_pub)
+void publish_robot_state(const jaka_driver::ControllerFrame &frame)
 {
-    sensor_msgs::msg::JointState joint_position;
-    JointValue joint_pos;
-    if (robot.get_joint_position(&joint_pos) != 0)
-    {
-        RCLCPP_ERROR(rclcpp::get_logger("joint_position_callback"), "Failed to get joint position!");
-        return;
-    }
-    joint_position.header.stamp = rclcpp::Clock().now();
-    for (int i = 0; i < 6; i++)
-    {
-        joint_position.position.push_back(joint_pos.jVal[i]);
-        joint_position.name.push_back("joint_" + to_string(i + 1));
-    }
-    joint_position_pub->publish(joint_position);
-}
-
-void robot_states_callback(const rclcpp::Publisher<jaka_msgs::msg::RobotMsg>::SharedPtr& robot_states_pub)
-{
-    jaka_msgs::msg::RobotMsg robot_states;
-    RobotStatus_simple robotstatus_simple;
-    ProgramState programstate;
-    BOOL in_pos = true;
-    BOOL in_col = false;
-    BOOL drag_mode = false;
-    BOOL emergency_stop = false;
-    robot.is_in_pos(&in_pos);
-    robot.is_in_collision(&in_col);
-    robot.is_in_drag_mode(&drag_mode);
-    robot.is_in_estop(&emergency_stop);
-    if (robot.get_robot_status_simple(&robotstatus_simple) != 0)
-    {
-        RCLCPP_ERROR(rclcpp::get_logger("robot_states_callback"), "Failed to get robot status!");
-        return;
-    }
-    if (robot.get_program_state(&programstate) != 0)
-    {
-        RCLCPP_ERROR(rclcpp::get_logger("robot_states_callback"), "Failed to get program state!");
-        return;
-    }
-
-    if(emergency_stop)
-    {
-        robot_states.motion_state = 2;
-    }
-    else if(robotstatus_simple.errcode)
-    {
-        robot_states.motion_state = 4;
-    }
-    else if(in_pos && programstate == PROGRAM_IDLE && (!drag_mode))
-    {
-        robot_states.motion_state = 0;
-    }
-    else if(programstate == PROGRAM_PAUSED)
-    {
-        robot_states.motion_state = 1;
-    }
-    // else if((!in_pos) || programstate == PROGRAM_RUNNING || robotstatus.drag_status)
-    else if((!in_pos) || programstate == PROGRAM_RUNNING || drag_mode)
-    {
-        robot_states.motion_state = 3;
-    }
-
-    // if(robotstatus.powered_on)
-    if(robotstatus_simple.powered_on)
-    {
-        robot_states.power_state = 1;
- 
-    }
+    jaka_msgs::msg::RobotMsg state;
+    if (frame.estop)
+        state.motion_state = 2;
+    else if (!frame.error.empty())
+        state.motion_state = 4;
+    else if (frame.paused || frame.program == 2)
+        state.motion_state = 1;
+    else if (!frame.inpos || frame.program != 0 || frame.dragging)
+        state.motion_state = 3;
     else
-    {
-        robot_states.power_state = 0;
-    }
-
-    // if(robotstatus.enabled)
-    if(robotstatus_simple.enabled)
-    {
-        robot_states.servo_state = 1;
-    }
-    else
-    {
-        robot_states.servo_state = 0;
-    }
-
-    if(in_col)
-    {
-        robot_states.collision_state = 1;
-    }
-    else
-    {
-        robot_states.collision_state = 0;
-    }
-    robot_states_pub->publish(robot_states);
+        state.motion_state = 0;
+    state.power_state = frame.powered;
+    state.servo_state = frame.enabled;
+    state.collision_state = frame.protective_stop;
+    robot_state_pub->publish(state);
 }
 
 void stop_jog_callback()
@@ -1277,10 +1186,7 @@ void login_sdk(std_srvs::srv::Trigger::Response &response)
 
     if (ret == 0)
     {
-        if (light_topic && robot.get_user_frame_id(&login_frame_id) != 0) {
-            login_frame_id = -1;
-            RCLCPP_WARN(rclcpp::get_logger("jaka_driver"), "TCP frame_id unavailable until next login");
-        }
+        controller_status.start(robot_ip);
         sdk_logged_in.store(true);
 
         response.success = true;
@@ -1446,6 +1352,7 @@ void logout_callback(
 
     if (ret == 0)
     {
+        controller_status.stop();
         response->success = true;
         response->message = "login_out has been executed";
     }
@@ -1457,44 +1364,30 @@ void logout_callback(
     }
 }
 
-void publish_telemetry(chrono::milliseconds period){
-	JointValue temp_joints;
-
+void publish_telemetry(jaka_driver::TrajectoryServer &server, chrono::milliseconds period)
+{
+    jaka_driver::ControllerFrame frame;
+    auto due = chrono::steady_clock::time_point{};
     while (rclcpp::ok())
     {
-        if (!sdk_logged_in.load())
+        if (!controller_status.wait_next(frame) || !sdk_logged_in.load()) continue;
+        try
         {
-            rclcpp::sleep_for(chrono::milliseconds(100));
-            continue;
-        }
-
-        const auto start = chrono::steady_clock::now();
-        {
-            std::lock_guard<std::mutex> lock(session_mutex);
-            if (!sdk_logged_in.load())
-                continue;
-
-            if (sdk_session.streaming) {
-                // The action worker publishes measured joint feedback while streaming.
-            } else if (light_topic) {
-                tool_position_callback(tool_position_pub);
-                joint_position_callback(joint_position_pub);
-            } else {
-                const int ret = robot.get_joint_position(&temp_joints);
-                if (ret == 0) {
-                    tool_position_callback(tool_position_pub);
-                    joint_position_callback(joint_position_pub);
-                    robot_states_callback(robot_state_pub);
-                } else {
-                    RCLCPP_ERROR(rclcpp::get_logger("jaka_driver"), "Joint probe failed, rc=%d", ret);
-                }
+            if (frame.received >= due)
+            {
+                // Keep the requested cadence across irregular arrivals. Skip
+                // missed periods and never restamp or repeat a cached frame.
+                due = frame.received >= due + period ? frame.received + period : due + period;
+                publish_positions(frame);
+                if (!light_topic) publish_robot_state(frame);
             }
+            if (frame.powered) server.publish_feedback(frame);
         }
-
-        if (light_topic)
-            std::this_thread::sleep_until(std::max(start + period, chrono::steady_clock::now() + chrono::milliseconds(1)));
-        else
-            rclcpp::sleep_for(chrono::milliseconds(100));
+        catch (const std::exception &e)
+        {
+            if (rclcpp::ok())
+                RCLCPP_WARN(rclcpp::get_logger("jaka_driver"), "Telemetry publish failed: %s", e.what());
+        }
     }
 }
 
@@ -1504,7 +1397,6 @@ int main(int argc, char *argv[])
     setlocale(LC_ALL, "");
     rclcpp::init(argc, argv);
     auto node = rclcpp::Node::make_shared("jaka_driver");
-    rclcpp::Rate rate(125); 
     string default_ip = "10.5.5.100";
     robot_ip = node->declare_parameter<std::string>("ip", default_ip);
 
@@ -1567,7 +1459,7 @@ int main(int argc, char *argv[])
     joint_position_pub = node->create_publisher<sensor_msgs::msg::JointState>("/jaka_driver/joint_position", 10);
     // Report robot event status information
     light_topic = node->declare_parameter<bool>("light_topic", false);
-    const auto period = node->declare_parameter<int>("tcp_period_ms", 50);
+    const auto period = node->declare_parameter<int>("tcp_period_ms", 20);
     if (light_topic && (period < 1 || period > 1000))
         throw std::invalid_argument("tcp_period_ms must be 1..1000");
     if (!light_topic)
@@ -1592,10 +1484,11 @@ int main(int argc, char *argv[])
         else
             RCLCPP_INFO(node->get_logger(), "SDK login successful");
     }
-    if (light_topic)
-        RCLCPP_INFO(node->get_logger(), "TCP + joint only, target period %d ms", static_cast<int>(period));
-    jaka_driver::TrajectoryServer trajectory_server(*node, sdk_session, joint_position_pub);
-    thread conn_state_thread(publish_telemetry, chrono::milliseconds(period));
+    const auto topic_period = chrono::milliseconds(light_topic ? period : 100);
+    RCLCPP_INFO(node->get_logger(), "Port 10000 measured feedback, topic period %ld ms",
+                static_cast<long>(topic_period.count()));
+    jaka_driver::TrajectoryServer trajectory_server(*node, sdk_session, controller_status);
+    thread conn_state_thread(publish_telemetry, std::ref(trajectory_server), topic_period);
 
     RCLCPP_INFO(rclcpp::get_logger("rclcpp"), "start");
 
@@ -1607,6 +1500,7 @@ int main(int argc, char *argv[])
     executor.add_node(node);
     executor.spin();
     trajectory_server.shutdown();
+    controller_status.stop();
 
     rclcpp::shutdown();
 

@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.8)
 project(jaka_driver)
 
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -9,6 +13,7 @@ set(CMAKE_CXX_STANDARD 17)
 
 # find dependencies
 find_package(ament_cmake REQUIRED)
+find_package(nlohmann_json REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(trajectory_msgs REQUIRED)
@@ -28,7 +33,7 @@ find_package(std_srvs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 
 # Declare executable targets
-add_executable(jaka_driver src/jaka_driver.cpp src/trajectory_server.cpp src/trajectory.cpp)
+add_executable(jaka_driver src/jaka_driver.cpp src/trajectory_server.cpp src/controller_status.cpp src/trajectory.cpp)
 add_executable(sdk_test src/sdk_test.cpp)
 add_executable(client src/client.cpp)
 add_executable(servoj_demo src/servoj_demo.cpp)
@@ -110,7 +115,7 @@ set(LIBRARY_DIR ${CMAKE_CURRENT_SOURCE_DIR}/lib)
 link_directories(${LIBRARY_DIR})
 
 # Find the library and link it properly
-target_link_libraries(jaka_driver ${LIBRARY_DIR}/libjakaAPI.so)
+target_link_libraries(jaka_driver ${LIBRARY_DIR}/libjakaAPI.so nlohmann_json::nlohmann_json)
 target_link_libraries(sdk_test ${LIBRARY_DIR}/libjakaAPI.so)
 target_link_libraries(client ${LIBRARY_DIR}/libjakaAPI.so)
 target_link_libraries(servoj_demo ${LIBRARY_DIR}/libjakaAPI.so)
