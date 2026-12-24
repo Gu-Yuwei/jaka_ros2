@@ -1,5 +1,48 @@
 # Improved Features
 
+## Joint trajectory action
+
+Send the **entire trajectory in one goal**. The driver samples it every 8 ms and calls `servo_j(ABS)`.
+
+| Goal field | What to send |
+| --- | --- |
+| `trajectory.joint_names` | All six names, `joint_1` through `joint_6`, each once. Use this order for every array. |
+| `trajectory.points` | 2–7501 waypoints. Leave `accelerations` and `effort` empty. |
+| `points[].positions` | Six **absolute angles in radians**. Include unchanged joints at every point. |
+| `points[].velocities` | Optional. Six values in rad/s at every point select cubic Hermite interpolation. Omit this field everywhere for linear interpolation. |
+| `points[].time_from_start` | Cumulative time in `{sec, nanosec}`. Start at zero and increase strictly. Total duration must be 8 ms to 60 s. |
+| `trajectory.header.stamp` | Optional. Omit to start after checks, or supply an absolute system time in `{sec, nanosec}` up to 10 s ahead. |
+
+**1. Check the start pose.** The robot must be enabled and stationary. The first point must match each measured joint within 0.002 rad by default. The driver does not move to the starting pose.
+
+```bash
+ros2 topic echo /jaka_driver/joint_position --once
+```
+
+**2. Send the goal.** This example moves J1 from 0 to 0.010 rad in 1 s, passing 0.005 rad at 0.5 s. J2–J6 stay fixed.
+
+> **This command can move the robot.** Replace all three points with your verified trajectory. The driver uses [A5 joint limits](src/jaka_description/urdf/jaka_a5.urdf) and defaults to 0.8 rad/s and 1.6 rad/s² per joint.
+
+```bash
+ros2 action send_goal /jaka_driver/follow_joint_trajectory \
+  control_msgs/action/FollowJointTrajectory --feedback '
+trajectory:
+  joint_names: [joint_1, joint_2, joint_3, joint_4, joint_5, joint_6]
+  points:
+    - positions:  [0.000, 1.0, -1.0, 0.5, 1.0, 0.0]
+      velocities: [0.000, 0.0,  0.0, 0.0, 0.0, 0.0]
+      time_from_start: {sec: 0, nanosec: 0}
+    - positions:  [0.005, 1.0, -1.0, 0.5, 1.0, 0.0]
+      velocities: [0.015, 0.0,  0.0, 0.0, 0.0, 0.0]
+      time_from_start: {sec: 0, nanosec: 500000000}
+    - positions:  [0.010, 1.0, -1.0, 0.5, 1.0, 0.0]
+      velocities: [0.000, 0.0,  0.0, 0.0, 0.0, 0.0]
+      time_from_start: {sec: 1, nanosec: 0}
+'
+```
+
+**3. Check the result.** `--feedback` shows `desired`, `actual` and `error`. Look for `SUCCEEDED` and `error_code: 0`. For rejected goals, check the driver log. For aborted goals, read `error_string`.
+
 ## Auto Login
 
 **Startup and telemetry** — By default, the driver logs in automatically and publishes all status topics without powering on or enabling the robot. Set `auto_login:=false` to log in manually.

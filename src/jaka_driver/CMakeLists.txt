@@ -1,8 +1,6 @@
 cmake_minimum_required(VERSION 3.8)
 project(jaka_driver)
 
-set(CMAKE_BUILD_TYPE Debug)
-
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -12,6 +10,8 @@ set(CMAKE_CXX_STANDARD 17)
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
+find_package(trajectory_msgs REQUIRED)
 find_package(rclpy REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -28,13 +28,15 @@ find_package(std_srvs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 
 # Declare executable targets
-add_executable(jaka_driver src/jaka_driver.cpp)
+add_executable(jaka_driver src/jaka_driver.cpp src/trajectory_server.cpp src/trajectory.cpp)
 add_executable(sdk_test src/sdk_test.cpp)
 add_executable(client src/client.cpp)
 add_executable(servoj_demo src/servoj_demo.cpp)
 
 # Link libraries
 ament_target_dependencies(jaka_driver
+  rclcpp_action
+  trajectory_msgs
   rclcpp
   std_msgs
   std_srvs

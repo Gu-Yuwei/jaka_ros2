@@ -42,9 +42,7 @@
 #include "jaka_driver/jktypes.h"
 #include "jaka_driver/conversion.h"
 
-#include <action_msgs/msg/goal_status_array.hpp>
-#include <control_msgs/action/follow_joint_trajectory.hpp>
-#include <trajectory_msgs/msg/joint_trajectory.hpp>
+#include "jaka_driver/trajectory_server.hpp"
 
 #include <string>
 #include <map>
@@ -84,6 +82,7 @@ map<int, string>mapErr = {
 std::string robot_ip = "10.5.5.100";
 std::atomic<bool> sdk_logged_in{false};
 std::mutex session_mutex;
+jaka_driver::Session sdk_session(robot, sdk_logged_in, session_mutex, jog_count);
 bool light_topic = false;  // Fixed at startup.
 int login_frame_id = -1;  // Protected by session_mutex.
 
@@ -347,6 +346,7 @@ void stop_move_callback(
     const std::shared_ptr<std_srvs::srv::Trigger::Request>,
     std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
+    jaka_driver::Session::Interrupt interrupt(sdk_session);
     //Initialize jog related parameters
     jog_count.store(0);
     jog_count_temp.store(0);
@@ -1241,6 +1241,8 @@ void robot_states_callback(const rclcpp::Publisher<jaka_msgs::msg::RobotMsg>::Sh
 
 void stop_jog_callback()
 {
+    std::lock_guard<std::mutex> guard(sdk_session.command);
+    if (sdk_session.active) return;
     if (!sdk_logged_in.load())
     {
         jog_count.store(0);
@@ -1368,6 +1370,7 @@ void disable_robot_callback(
     const std::shared_ptr<std_srvs::srv::Trigger::Request>,
     std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
+    jaka_driver::Session::Interrupt interrupt(sdk_session);
     std::lock_guard<std::mutex> lock(session_mutex);
 
     if (!sdk_logged_in.load())
@@ -1471,7 +1474,9 @@ void publish_telemetry(chrono::milliseconds period){
             if (!sdk_logged_in.load())
                 continue;
 
-            if (light_topic) {
+            if (sdk_session.streaming) {
+                // The action worker publishes measured joint feedback while streaming.
+            } else if (light_topic) {
                 tool_position_callback(tool_position_pub);
                 joint_position_callback(joint_position_pub);
             } else {
@@ -1510,51 +1515,51 @@ int main(int argc, char *argv[])
     auto interrupt_callback_group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
 
     // Linear motion (in customized user coordinate system)
-    auto linear_move_service = node->create_service<jaka_msgs::srv::Move>("/jaka_driver/linear_move", &linear_move_callback,  rmw_qos_profile_services_default, sdk_callback_group);
+    auto linear_move_service = node->create_service<jaka_msgs::srv::Move>("/jaka_driver/linear_move", sdk_session.when_idle(&linear_move_callback),  rmw_qos_profile_services_default, sdk_callback_group);
     // Joint motion
-    auto joint_move_service = node->create_service<jaka_msgs::srv::Move>("/jaka_driver/joint_move", &joint_move_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto joint_move_service = node->create_service<jaka_msgs::srv::Move>("/jaka_driver/joint_move", sdk_session.when_idle(&joint_move_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Jog motion
-    auto jog_service = node->create_service<jaka_msgs::srv::Move>("/jaka_driver/jog", &jog_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto jog_service = node->create_service<jaka_msgs::srv::Move>("/jaka_driver/jog", sdk_session.when_idle(&jog_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Servo Position Control Mode Enable
-    auto servo_move_enable_service = node->create_service<jaka_msgs::srv::ServoMoveEnable>("/jaka_driver/servo_move_enable", &servo_move_enable_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto servo_move_enable_service = node->create_service<jaka_msgs::srv::ServoMoveEnable>("/jaka_driver/servo_move_enable", sdk_session.when_idle(&servo_move_enable_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Servo-mode motion in Cartesian space
-    auto servo_p_service = node->create_service<jaka_msgs::srv::ServoMove>("/jaka_driver/servo_p", &servo_p_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto servo_p_service = node->create_service<jaka_msgs::srv::ServoMove>("/jaka_driver/servo_p", sdk_session.when_idle(&servo_p_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Joint space servo mode motion
-    auto servo_j_service = node->create_service<jaka_msgs::srv::ServoMove>("/jaka_driver/servo_j", &servo_j_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto servo_j_service = node->create_service<jaka_msgs::srv::ServoMove>("/jaka_driver/servo_j", sdk_session.when_idle(&servo_j_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // stop motion
     auto stop_move_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/stop_move", &stop_move_callback, rmw_qos_profile_services_default, interrupt_callback_group);
     // Setting tcp parameters
-    auto set_toolframe_service = node->create_service<jaka_msgs::srv::SetTcpFrame>("/jaka_driver/set_toolframe", &set_toolFrame_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto set_toolframe_service = node->create_service<jaka_msgs::srv::SetTcpFrame>("/jaka_driver/set_toolframe", sdk_session.when_idle(&set_toolFrame_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Setting user coordinate system parameters
-    auto set_userframe_service = node->create_service<jaka_msgs::srv::SetUserFrame>("/jaka_driver/set_userframe", &set_userFrame_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto set_userframe_service = node->create_service<jaka_msgs::srv::SetUserFrame>("/jaka_driver/set_userframe", sdk_session.when_idle(&set_userFrame_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Set the center of gravity parameters of the robot arm load
-    auto set_payload_service = node->create_service<jaka_msgs::srv::SetPayload>("/jaka_driver/set_payload", &set_payload_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto set_payload_service = node->create_service<jaka_msgs::srv::SetPayload>("/jaka_driver/set_payload", sdk_session.when_idle(&set_payload_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Set free drive mode
-    auto drag_move_service = node->create_service<std_srvs::srv::SetBool>("/jaka_driver/drag_move", &drag_mode_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto drag_move_service = node->create_service<std_srvs::srv::SetBool>("/jaka_driver/drag_move", sdk_session.when_idle(&drag_mode_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Set collision sensitivity
-    auto set_collisionlevel_service = node->create_service<jaka_msgs::srv::SetCollision>("/jaka_driver/set_collisionlevel", &set_collisionLevel_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto set_collisionlevel_service = node->create_service<jaka_msgs::srv::SetCollision>("/jaka_driver/set_collisionlevel", sdk_session.when_idle(&set_collisionLevel_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Set IO
-    auto set_io_service = node->create_service<jaka_msgs::srv::SetIO>("jaka_driver/set_io",&set_io_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto set_io_service = node->create_service<jaka_msgs::srv::SetIO>("jaka_driver/set_io",sdk_session.when_idle(&set_io_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Get IO
-    auto get_io_service = node->create_service<jaka_msgs::srv::GetIO>("jaka_driver/get_io",&get_io_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto get_io_service = node->create_service<jaka_msgs::srv::GetIO>("jaka_driver/get_io",sdk_session.when_idle(&get_io_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // The positive solution
-    auto get_fk_service = node->create_service<jaka_msgs::srv::GetFK>("jaka_driver/get_fk", &get_fk_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto get_fk_service = node->create_service<jaka_msgs::srv::GetFK>("jaka_driver/get_fk", sdk_session.when_idle(&get_fk_callback), rmw_qos_profile_services_default, sdk_callback_group);
     // Find the inverse solution
-    auto get_ik_service = node->create_service<jaka_msgs::srv::GetIK>("jaka_driver/get_ik", &get_ik_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto get_ik_service = node->create_service<jaka_msgs::srv::GetIK>("jaka_driver/get_ik", sdk_session.when_idle(&get_ik_callback), rmw_qos_profile_services_default, sdk_callback_group);
 
     // Force-sensor and force-control SDK services.
-    auto get_torque_sensor_data_service = node->create_service<jaka_msgs::srv::GetTorqueSensorData>("/jaka_driver/get_torque_sensor_data", &get_torque_sensor_data_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto get_torque_sensor_mode_service = node->create_service<jaka_msgs::srv::GetTorqueSensorMode>("/jaka_driver/get_torque_sensor_mode", &get_torque_sensor_mode_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto set_torque_sensor_mode_service = node->create_service<jaka_msgs::srv::SetTorqueSensorMode>("/jaka_driver/set_torque_sensor_mode", &set_torque_sensor_mode_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto get_torque_sensor_comm_service = node->create_service<jaka_msgs::srv::GetTorqueSensorComm>("/jaka_driver/get_torque_sensor_comm", &get_torque_sensor_comm_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto set_torque_sensor_comm_service = node->create_service<jaka_msgs::srv::SetTorqueSensorComm>("/jaka_driver/set_torque_sensor_comm", &set_torque_sensor_comm_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto get_ft_ctrl_mode_service = node->create_service<jaka_msgs::srv::GetFtCtrlMode>("/jaka_driver/get_ft_ctrl_mode", &get_ft_ctrl_mode_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto set_ft_ctrl_mode_service = node->create_service<jaka_msgs::srv::SetFtCtrlMode>("/jaka_driver/set_ft_ctrl_mode", &set_ft_ctrl_mode_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto get_ft_ctrl_config_service = node->create_service<jaka_msgs::srv::GetFtCtrlConfig>("/jaka_driver/get_ft_ctrl_config", &get_ft_ctrl_config_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto set_ft_ctrl_config_service = node->create_service<jaka_msgs::srv::SetFtCtrlConfig>("/jaka_driver/set_ft_ctrl_config", &set_ft_ctrl_config_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto get_ft_ctrl_frame_service = node->create_service<jaka_msgs::srv::GetFtCtrlFrame>("/jaka_driver/get_ft_ctrl_frame", &get_ft_ctrl_frame_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto set_ft_ctrl_frame_service = node->create_service<jaka_msgs::srv::SetFtCtrlFrame>("/jaka_driver/set_ft_ctrl_frame", &set_ft_ctrl_frame_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto disable_force_control_service = node->create_service<jaka_msgs::srv::DisableForceControl>("/jaka_driver/disable_force_control", &disable_force_control_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto get_torque_sensor_data_service = node->create_service<jaka_msgs::srv::GetTorqueSensorData>("/jaka_driver/get_torque_sensor_data", sdk_session.when_idle(&get_torque_sensor_data_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto get_torque_sensor_mode_service = node->create_service<jaka_msgs::srv::GetTorqueSensorMode>("/jaka_driver/get_torque_sensor_mode", sdk_session.when_idle(&get_torque_sensor_mode_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto set_torque_sensor_mode_service = node->create_service<jaka_msgs::srv::SetTorqueSensorMode>("/jaka_driver/set_torque_sensor_mode", sdk_session.when_idle(&set_torque_sensor_mode_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto get_torque_sensor_comm_service = node->create_service<jaka_msgs::srv::GetTorqueSensorComm>("/jaka_driver/get_torque_sensor_comm", sdk_session.when_idle(&get_torque_sensor_comm_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto set_torque_sensor_comm_service = node->create_service<jaka_msgs::srv::SetTorqueSensorComm>("/jaka_driver/set_torque_sensor_comm", sdk_session.when_idle(&set_torque_sensor_comm_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto get_ft_ctrl_mode_service = node->create_service<jaka_msgs::srv::GetFtCtrlMode>("/jaka_driver/get_ft_ctrl_mode", sdk_session.when_idle(&get_ft_ctrl_mode_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto set_ft_ctrl_mode_service = node->create_service<jaka_msgs::srv::SetFtCtrlMode>("/jaka_driver/set_ft_ctrl_mode", sdk_session.when_idle(&set_ft_ctrl_mode_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto get_ft_ctrl_config_service = node->create_service<jaka_msgs::srv::GetFtCtrlConfig>("/jaka_driver/get_ft_ctrl_config", sdk_session.when_idle(&get_ft_ctrl_config_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto set_ft_ctrl_config_service = node->create_service<jaka_msgs::srv::SetFtCtrlConfig>("/jaka_driver/set_ft_ctrl_config", sdk_session.when_idle(&set_ft_ctrl_config_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto get_ft_ctrl_frame_service = node->create_service<jaka_msgs::srv::GetFtCtrlFrame>("/jaka_driver/get_ft_ctrl_frame", sdk_session.when_idle(&get_ft_ctrl_frame_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto set_ft_ctrl_frame_service = node->create_service<jaka_msgs::srv::SetFtCtrlFrame>("/jaka_driver/set_ft_ctrl_frame", sdk_session.when_idle(&set_ft_ctrl_frame_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto disable_force_control_service = node->create_service<jaka_msgs::srv::DisableForceControl>("/jaka_driver/disable_force_control", sdk_session.when_idle(&disable_force_control_callback), rmw_qos_profile_services_default, sdk_callback_group);
 
     // End position pose status information reporting
     tool_position_pub = node->create_publisher<geometry_msgs::msg::TwistStamped>("/jaka_driver/tool_position", 10);
@@ -1572,12 +1577,12 @@ int main(int argc, char *argv[])
     auto stop_jog = node->create_wall_timer(chrono::seconds(3), stop_jog_callback, sdk_callback_group);
 
     // Robot lifecycle management services
-    auto login_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/login", &login_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto power_on_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/power_on", &power_on_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto enable_robot_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/enable_robot", &enable_robot_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto login_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/login", sdk_session.when_idle(&login_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto power_on_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/power_on", sdk_session.when_idle(&power_on_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto enable_robot_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/enable_robot", sdk_session.when_idle(&enable_robot_callback), rmw_qos_profile_services_default, sdk_callback_group);
     auto disable_robot_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/disable_robot", &disable_robot_callback, rmw_qos_profile_services_default, interrupt_callback_group);
-    auto power_off_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/power_off", &power_off_callback, rmw_qos_profile_services_default, sdk_callback_group);
-    auto logout_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/logout", &logout_callback, rmw_qos_profile_services_default, sdk_callback_group);
+    auto power_off_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/power_off", sdk_session.when_idle(&power_off_callback), rmw_qos_profile_services_default, sdk_callback_group);
+    auto logout_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/logout", sdk_session.when_idle(&logout_callback), rmw_qos_profile_services_default, sdk_callback_group);
 
     if (node->declare_parameter<bool>("auto_login", true)) {
         std_srvs::srv::Trigger::Response result;
@@ -1589,6 +1594,7 @@ int main(int argc, char *argv[])
     }
     if (light_topic)
         RCLCPP_INFO(node->get_logger(), "TCP + joint only, target period %d ms", static_cast<int>(period));
+    jaka_driver::TrajectoryServer trajectory_server(*node, sdk_session, joint_position_pub);
     thread conn_state_thread(publish_telemetry, chrono::milliseconds(period));
 
     RCLCPP_INFO(rclcpp::get_logger("rclcpp"), "start");
@@ -1600,6 +1606,7 @@ int main(int argc, char *argv[])
 
     executor.add_node(node);
     executor.spin();
+    trajectory_server.shutdown();
 
     rclcpp::shutdown();
 
