@@ -457,8 +457,6 @@ The following table provides an overview of the executables in `jaka_driver` pac
 |------------------|------------------|--------------------------------------------------------------------------------------------------------------------|
 | jaka_driver.cpp  | *jaka_driver*      | Main driver node that handles ROS 2 topics and service calls for lifecycle management, motion control, robot configuration, I/O, kinematics, and robot-state reporting. |
 | client.cpp       | *linear_move_client*| ROS 2 client node that sends service requests to the `/jaka_driver/linear_move` service to command the robot to move linearly based on user-specified poses and motion parameters. |
-| sdk_test.cpp     | *moveit_server*    | Tests the JAKA robot SDK by connecting to the robot, enabling it, and retrieving joint positions to verify communication and status information. |
-| servoj_demo.cpp  | *client_test*      | Enables the robot's servo mode using the `/jaka_driver/servo_move_enable` service to switch the robot into servo mode. After enabling servo mode, it uses the `/jaka_driver/servo_j` service to incrementally move the robot's joints to predefined positions, hence creating a continuous motion effect. |
 
 ### 3.2.2 Services
 
@@ -776,38 +774,6 @@ cartesian_pose: [130.7, 116, 291, 3.13, 0, -1.5707]
 
 ### 4.1.4	Running Executables in the JAKA Driver Package
 
-In addition to the `jaka_driver` node, the JAKA driver package includes other executables for basic testing of certain services and SDK functions available in the `jaka_driver` package. These executables allow you to interact with the robot in different ways, test specific services, and verify robot functionality. 
-Below are the necessary steps and examples for running these executables.
-
-**1) Running the Servo J Executable**  
-The `servoj_demo` executable is used to test the robot's servo mode by enabling it and commanding the robot to move incrementally to specific joint positions. This executable tests the `/jaka_driver/servo_move_enable` and `/jaka_driver/servo_j` services, which control the robot's joint motion in servo mode.  
-To run the executable, first ensure that the `jaka_driver` node is running. Use the following command to launch the driver and establish a connection to the robot:
-```bash
-ros2 launch jaka_driver robot_start.launch.py ip:=<robot_ip>
-```
-> **Note:** Replace `<robot_ip>` with the actual IP address of your robot.  
-
-Then, launch the executable with the following command:
-```bash
-ros2 run jaka_driver servoj_demo
-```
-This will enable the servo mode and start executing joint movements. The servo motion will move the robot incrementally to the specified joint positions, demonstrating its basic control functionality.
-
-  <figure id="figure-4-8">
-    <img src="images/Figure 4-8: Servoj Demo Executable.png" alt="Servoj Demo Executable">
-    <figcaption>
-      <p align="center"><strong>Figure 4-8: Servoj Demo Executable Command Output</strong></p>
-    </figcaption>
-  </figure>
-
-  <figure id="figure-4-9">
-    <img src="images/Figure 4-9: ServoJ Demo Execution.png" alt="ServoJ Demo Execution">
-    <figcaption>
-      <p align="center"><strong>Figure 4-9: ServoJ Demo Execution</strong></p>
-    </figcaption>
-  </figure>
-
-**2) Running the Client Executable**  
 The `client` executable is a service client node designed to test the `/jaka_driver/linear_move` service. This executable sends a request to the `linear_move` service to move the robot to a specific Cartesian position in its workspace.  
 To use the client, ensure that the `jaka_driver` node is running first. Use the following command to launch the driver and establish a connection to the robot:
 ```bash
@@ -839,23 +805,6 @@ ros2 run jaka_driver client 111.126, 282.111, 271.55, 3.142, 0, -0.698
     <img src="images/Figure 4-11: Client Execution.png" alt="Client Execution">
     <figcaption>
       <p align="center"><strong>Figure 4-11: Client Execution</strong></p>
-    </figcaption>
-  </figure>
-
-**3) Running the SDK Test Executable**  
-The `sdk_test` executable connects to the robot at the specified IP address and verifies communication with the robot by enabling it and retrieving the current joint positions. This serves as a basic verification step to ensure that the robot is powered on and the connection is functional.   
-The executable accesses the robot's current joint positions using the SDK and displays the retrieved values. Unlike the previous two executables, `sdk_test` does not require the `jaka_driver` node to be running, as it automatically powers on the robot and enables it.  
-To run the SDK test, simply execute the following command:
-```bash
-ros2 run jaka_driver sdk_test --ros-args -p ip:=<robot_ip>
-```
-
-> **Note:** Replace `<robot_ip>` with the actual IP address of your robot.
-
-  <figure id="figure-4-12">
-    <img src="images/Figure 4-12: SDK Test Executable.png" alt="SDK Test Executable">
-    <figcaption>
-      <p align="center"><strong>Figure 4-12: SDK Test Executable Command Output</strong></p>
     </figcaption>
   </figure>
 

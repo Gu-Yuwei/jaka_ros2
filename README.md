@@ -2,9 +2,9 @@
 
 ## Joint trajectory action
 
-Send the **entire trajectory in one goal**. The driver samples it every 8 ms and calls `servo_j(ABS)`.
+Send the **entire trajectory in one goal**. The driver uses [SDK EDG](https://www.jaka.com/docs/documents/SDK172/zh/_downloads/JAKA-SDK-Developer-Manual-V1.7.2-ZH.pdf#page=136) mode 0. Keep UDP **10020** free on the driver host and reachable from the controller. The driver selects the local IPv4 address from the TCP 10000 connection.
 
-The action checks three fresh frames on TCP **10000** before enabling servo. During execution the 8 ms loop only sends SDK commands. A separate receiver checks controller flags and tracking error. A disconnect, missing field or 40 ms gap aborts the goal. Reconnecting never resumes a goal.
+The driver enters ServoMove, checks three fresh EDG frames and sends absolute joint positions every 8 ms with `edg_servo_j`, starting at sample zero. It holds the endpoint until three consecutive frames confirm settling. An EDG sequence gap, 16 ms without fresh feedback or a missed dispatch aborts the goal. The driver exits ServoMove and closes EDG on completion or interruption.
 
 | Goal field | What to send |
 | --- | --- |
@@ -13,7 +13,7 @@ The action checks three fresh frames on TCP **10000** before enabling servo. Dur
 | `points[].positions` | Six **absolute angles in radians**. Include unchanged joints at every point. |
 | `points[].velocities` | Optional. Six values in rad/s at every point select cubic Hermite interpolation. Omit this field everywhere for linear interpolation. |
 | `points[].time_from_start` | Cumulative time in `{sec, nanosec}`. Start at zero and increase strictly. Total duration must be 8 ms to 60 s. |
-| `trajectory.header.stamp` | Optional. Omit to start after checks, or supply an absolute system time in `{sec, nanosec}` up to 10 s ahead. |
+| `trajectory.header.stamp` | Optional. Omit to start after checks, or supply an absolute system time in `{sec, nanosec}` up to 10 s ahead. Allow at least 0.5 s for EDG setup. Late starts abort. |
 
 **1. Check the start pose.** The robot must be enabled and stationary. The first point must match each measured joint within 0.002 rad by default. The driver does not move to the starting pose.
 
@@ -55,7 +55,7 @@ The driver logs in automatically and opens one read-only connection to TCP **100
 | `tool_position` | `actual_position` in mm and RPY degrees, with `jaka_user_frame_<current_user_id>` |
 | `robot_states` | Controller flags from the same stream, full mode only |
 
-Both position topics share the host receive timestamp and continue during trajectories. They pause when power is off or no fresh frames arrive. Action feedback uses the same measured joints.
+Both position topics use TCP 10000 and share the host receive timestamp throughout motion. They pause when power is off or frames are stale. Action feedback reports sampled EDG joint positions and velocities against the last dispatched target. The 125 Hz servo loop runs independently of ROS publication.
 
 Full mode targets 10 Hz. Light mode publishes only joint and TCP positions with a default period of 20 ms (target 50 Hz). Override `tcp_period_ms` to change the light-mode topic period independently of the controller push rate.
 
@@ -63,14 +63,14 @@ Full mode targets 10 Hz. Light mode publishes only joint and TCP positions with 
 ros2 launch jaka_driver robot_start.launch.py ip:=<your-robot-ip> light_topic:=true
 ```
 
-Keep the [port 10000 fields](https://www.jaka.com/docs/documents/TCPIP172/en/tcpip.html) above plus `inpos`, `powered_on`, `enabled`, `emergency_stop`, `protective_stop`, `on_soft_limit`, `drag_status`, `paused`, `interp_state` and `errcode` enabled. Verify complete frames arrive less than 40 ms apart before running a trajectory.
+Keep the [port 10000 fields](https://www.jaka.com/docs/documents/TCPIP172/en/tcpip.html) above plus `inpos`, `powered_on`, `enabled`, `emergency_stop`, `protective_stop`, `on_soft_limit`, `drag_status`, `paused`, `interp_state` and `errcode` enabled. Controller faults and disconnects abort the action. The TCP status timeout is 150 ms.
 
 ---
 ---
 
 # jaka_ros2 Package
 
-This project contains the source code for the **Jaka Robot Driver Package** in **ROS2** with **SDK version 2.2.2**. 
+The Humble `jaka_driver` package bundles **JAKA SDK 2.3.4** for Linux x86_64 and AArch64. CMake selects the target library. The separate `jaka_planner` package still uses its own SDK.
 
 ## Quick Start
 Before installing and building the **jaka_ros2** package, ensure that your system is running **Ubuntu 22.04 (Jammy)** and **ROS 2 Humble** as the middleware framework for compatibility and stability.
@@ -95,6 +95,8 @@ cd <path-to-where-the-repository-is-cloned>/jaka_ros2
 sudo apt install nlohmann-json3-dev
 colcon build --symlink-install
 ```
+
+For the driver alone, including native AArch64 builds, use `colcon build --packages-up-to jaka_driver`. The AArch64 library requires GLIBC 2.29 and GLIBCXX 3.4.26 or later.
 
 ### 3. Setup the terminal environment
 ```bash

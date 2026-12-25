@@ -19,6 +19,7 @@ using namespace std::chrono_literals;
 using Clock = ControllerFrame::Clock;
 using Json = nlohmann::json;
 constexpr auto max_age = 40ms;
+constexpr auto status_timeout = 150ms;
 
 struct Socket {
   int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -137,13 +138,24 @@ void ControllerStatus::receive(const std::string &ip) {
       if (!available(socket.fd, POLLOUT))
         throw std::runtime_error("JAKA status connection timed out");
 
+      // Use the address selected by the controller route, including on multi-NIC hosts.
+      sockaddr_in local{};
+      socklen_t length = sizeof(local);
+      char ip_text[INET_ADDRSTRLEN]{};
+      if (getsockname(socket.fd, reinterpret_cast<sockaddr *>(&local), &length) ||
+          !inet_ntop(AF_INET, &local.sin_addr, ip_text, sizeof(ip_text)))
+        throw std::runtime_error("Cannot determine the local JAKA address");
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        local_ip_ = ip_text;
+      }
       std::string pending;
       std::array<char, 16384> bytes;
       std::vector<ControllerFrame> batch;
       auto last_complete = Clock::now();
       while (!stopping_) {
         // Slow controllers can still publish telemetry. The action enforces
-        // its own 40 ms deadline independently of poll and reconnect timing.
+        // its own deadline independently of poll and reconnect timing.
         if (Clock::now() - last_complete > 3s)
           throw std::runtime_error("No complete JAKA port 10000 frame for 3 s");
         if (!available(socket.fd, POLLIN)) continue;
@@ -196,10 +208,9 @@ void ControllerStatus::accept(const ControllerFrame &frame, bool last_in_batch) 
       // Check the gap before replacing latest_, even if the SDK call spanned
       // the timeout. Never let a good frame overwrite an earlier fault.
       const auto previous = frames_ ? latest_.received : watching_since_;
-      if (Clock::now() - previous >= max_age)
-        throw std::runtime_error("No fresh complete JAKA status within 40 ms");
+      if (Clock::now() - previous >= status_timeout)
+        throw std::runtime_error("TCP 10000 status gap exceeded the action timeout");
       frame.require_ready();
-      if (observer_) settled_ = observer_(frame.joints, frame.received, last_in_batch);
       if (last_in_batch) ++frames_;
     } catch (...) {
       failure_ = std::current_exception();
@@ -219,17 +230,24 @@ bool ControllerStatus::wait_next(ControllerFrame &frame) {
 
 void ControllerStatus::check_locked() const {
   if (failure_) std::rethrow_exception(failure_);
-  if (!frames_ || Clock::now() - latest_.received >= max_age)
-    throw std::runtime_error("No fresh JAKA status within 40 ms");
+  if (!frames_ || Clock::now() - latest_.received >= status_timeout)
+    throw std::runtime_error("Stale TCP 10000 controller status");
+}
+
+std::string ControllerStatus::local_ip() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  check_locked();
+  return local_ip_;
 }
 
 Joints ControllerStatus::begin() {
   std::unique_lock<std::mutex> lock(mutex_);
+  // During EDG, this channel monitors controller flags only. Position freshness
+  // is enforced independently on every servo tick by the EDG watchdog.
   watching_since_ = Clock::now();
   frames_ = 0;
   failure_ = nullptr;
-  settled_ = false;
-  if (!updated_.wait_for(lock, 3 * max_age, [&] { return failure_ || frames_ >= 3; }))
+  if (!updated_.wait_for(lock, 3 * status_timeout, [&] { return failure_ || frames_ >= 3; }))
     throw std::runtime_error("Insufficient frames on JAKA port 10000. Check push settings and fields");
   check_locked();
   return latest_.joints;
@@ -238,27 +256,19 @@ Joints ControllerStatus::begin() {
 Joints ControllerStatus::preflight() {
   const auto now = Clock::now();
   std::unique_lock<std::mutex> lock(mutex_);
-  if (!updated_.wait_for(lock, max_age, [&] { return failure_ || latest_.received >= now; }))
+  if (!updated_.wait_for(lock, status_timeout, [&] { return failure_ || latest_.received >= now; }))
     throw std::runtime_error("No new JAKA port 10000 frame after servo enable");
   check_locked();
   return latest_.joints;
 }
 
-void ControllerStatus::observe(Observer observer) {
+void ControllerStatus::check() {
   std::lock_guard<std::mutex> lock(mutex_);
   check_locked();
-  observer_ = std::move(observer);
-}
-
-bool ControllerStatus::check() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  check_locked();
-  return settled_;
 }
 
 void ControllerStatus::end() {
   std::lock_guard<std::mutex> lock(mutex_);
   watching_since_ = {};
-  observer_ = {};
 }
 }  // namespace jaka_driver

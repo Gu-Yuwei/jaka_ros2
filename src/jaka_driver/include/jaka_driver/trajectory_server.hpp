@@ -19,6 +19,7 @@ struct Session {
   std::atomic<int> &jog_count;
   std::mutex command;
   std::atomic<bool> active{false};
+  std::atomic<bool> edg_fault{false};
   std::atomic<uint64_t> stops{0};
 
   Session(JAKAZuRobot &r, std::atomic<bool> &login, std::mutex &mutex, std::atomic<int> &jog)
@@ -28,9 +29,10 @@ struct Session {
   auto when_idle(Return (*callback)(Request, Response)) {
     return [this, callback](Request request, Response response) {
       std::lock_guard<std::mutex> guard(command);
-      if (active) {
+      if (active || edg_fault) {
         // All existing response types default to failure (ret=0 or success=false).
-        response->message = "Trajectory active, SDK request rejected";
+        response->message = edg_fault ? "EDG shutdown unconfirmed, check controller and restart driver"
+                                      : "Trajectory active, SDK request rejected";
         return;
       }
       callback(request, response);
@@ -52,7 +54,7 @@ class TrajectoryServer {
   TrajectoryServer(rclcpp::Node &node, Session &session, ControllerStatus &status);
   ~TrajectoryServer();
   void shutdown();
-  void publish_feedback(const ControllerFrame &frame);
+  void publish_feedback();
 
  private:
   using Clock = std::chrono::steady_clock;
@@ -60,6 +62,7 @@ class TrajectoryServer {
   void start(const std::shared_ptr<Handle> &handle);
   void run(const std::shared_ptr<Handle> &handle);
   void execute(const std::shared_ptr<Handle> &handle, bool &servo);
+  void stream(const std::shared_ptr<Handle> &handle);
   void check_stop(const std::shared_ptr<Handle> &handle) const;
 
   rclcpp::Node &node_;
@@ -68,6 +71,11 @@ class TrajectoryServer {
   std::mutex feedback_mutex_;
   std::shared_ptr<Handle> feedback_handle_;
   Clock::time_point feedback_start_{}, feedback_due_{};
+  std::string edg_ip_;  // Set before init, cleared only after EDG shutdown.
+  ControllerFrame edg_frame_;
+  Joints edg_velocity_{};
+  size_t edg_index_{};
+  std::atomic<bool> publishing_{false};
   Limits limits_;
   Profile profile_;
   Clock::time_point scheduled_{};

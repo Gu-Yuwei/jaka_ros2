@@ -374,8 +374,6 @@ c. 对于 **版本 2.1.14**，这些文件可以在解压后的 SDK 文件夹中
 | --------------- | -------------------- | ---------------------------------------------------- |
 | jaka_driver.cpp | *jaka_driver*        | 主要的驱动节点，用于初始化机器人，并处理 ROS 2 主题和服务调用，负责状态管理、I/O 和运动控制。 |
 | client.cpp      | *linear_move_client* | 一个 ROS 2 客户端节点，向 `/jaka_driver/linear_move` 服务发送服务请求，命令机器人根据用户指定的姿势和运动参数进行线性运动。 |
-| sdk_test.cpp    | *moveit_server*      | 通过连接机器人、启用机器人并获取关节位置来测试 JAKA 机器人 SDK，以验证通信和状态信息。 |
-| servoj_demo.cpp | *client_test*        | 使用 `/jaka_driver/servo_move_enable` 服务启用机器人的伺服模式，将机器人切换到伺服模式。启用伺服模式后，使用 `/jaka_driver/servo_j` 服务逐步移动机器人的关节到预定位置，从而创建连续的运动效果。 |
 
 #### 服务
 `jaka_driver` 节点提供了各种服务，按以下类别进行分类：
@@ -559,43 +557,6 @@ cartesian_pose: [130.7, 116, 291, 3.13, 0, -1.5707]
   </figure>
 
 #### 在 JAKA 驱动包中运行可执行文件
-除了 `jaka_driver` 节点外，JAKA 驱动包还包括其他可执行文件，用于基本测试 `jaka_driver` 包中某些服务和 SDK 功能。这些可执行文件允许您以不同的方式与机器人交互、测试特定的服务、并验证机器人的功能。  
-以下是运行这些可执行文件的必要步骤和示例。
-**(1) R运行 Servo J 可执行文件**  
-`servoj_demo` 可执行文件用于通过启用机器人伺服模式并命令机器人逐步移动到特定的关节位置来测试机器人的伺服模式。此可执行文件测试了 `/jaka_driver/servo_move_enable` 和 `/jaka_driver/servo_j` 服务，这些服务在伺服模式下控制机器人的关节运动。
-
-要运行此可执行文件，首先确保 `jaka_driver` 节点正在运行。使用以下命令启动驱动程序并建立与机器人的连接：
-```bash
-ros2 launch jaka_driver robot_start.launch.py ip:=<robot_ip>
-```
-> **注意：**
-将 `<robot_ip>` 替换为您的机器人的实际 IP 地址。  
-
-
-然后，使用以下命令启动可执行文件：
-```bash
-ros2 run jaka_driver servoj_demo
-```
-
-这将启用伺服模式并开始执行关节运动。
-
-伺服运动将逐步移动机器人到指定的关节位置，演示其基本控制功能。
-
-  <figure id="figure-4-8">
-    <img src="images/Figure 4-8: Servoj Demo Executable.png" alt="Servoj Demo Executable">
-    <figcaption>
-      <p align="center"><strong>图 4-8：Servoj 演示可执行命令输出 </strong></p>
-    </figcaption>
-  </figure>
-
-  <figure id="figure-4-9">
-    <img src="images/Figure 4-9: ServoJ Demo Execution.png" alt="ServoJ Demo Execution">
-    <figcaption>
-      <p align="center"><strong>图 4-9：ServoJ 演示执行</strong></p>
-    </figcaption>
-  </figure>
-
-**(2) 运行客户端可执行文件**  
 `client` 可执行文件是一个服务客户端节点，用于测试 `/jaka_driver/linear_move` 服务。此可执行文件向 `linear_move` 服务发送请求，将机器人移动到其工作空间中的特定笛卡尔位置。  
 
 使用客户端之前，首先确保 `jaka_driver` 节点正在运行。使用以下命令启动驱动程序并建立与机器人的连接：
@@ -630,27 +591,6 @@ ros2 run jaka_driver client 111.126, 282.111, 271.55, 3.142, 0, -0.698
     <img src="images/Figure 4-11: Client Execution.png" alt="Client Execution">
     <figcaption>
       <p align="center"><strong>图 4-11：客户端执行</strong></p>
-    </figcaption>
-  </figure>
-
-**(3) 运行 SDK 测试可执行文件**  
-`sdk_test` 可执行文件连接到指定 IP 地址的机器人，并通过启用机器人并检索当前关节位置来验证与机器人的通信。这是一个基本的验证步骤，用于确保机器人已开机且连接正常。  
-
-该可执行文件使用 SDK 访问机器人的当前关节位置并显示检索到的值。与前两个可执行文件不同，`sdk_test` 不需要 `jaka_driver` 节点运行，因为它会自动开启机器人并启用它。  
-
-要运行 SDK 测试，只需执行以下命令：
-
-```bash
-ros2 run jaka_driver sdk_test --ros-args -p ip:=<robot_ip>
-```
-> **注意：** 
-将 `<robot_ip>` 替换为您的机器人的实际 IP 地址。
-
-
-  <figure id="figure-4-12">
-    <img src="images/Figure 4-12: SDK Test Executable.png" alt="SDK Test Executable">
-    <figcaption>
-      <p align="center"><strong>图 4-12：SDK 测试可执行命令输出</strong></p>
     </figcaption>
   </figure>
 

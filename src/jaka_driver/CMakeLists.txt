@@ -34,9 +34,7 @@ find_package(rosidl_default_generators REQUIRED)
 
 # Declare executable targets
 add_executable(jaka_driver src/jaka_driver.cpp src/trajectory_server.cpp src/controller_status.cpp src/trajectory.cpp)
-add_executable(sdk_test src/sdk_test.cpp)
 add_executable(client src/client.cpp)
-add_executable(servoj_demo src/servoj_demo.cpp)
 
 # Link libraries
 ament_target_dependencies(jaka_driver
@@ -51,14 +49,6 @@ ament_target_dependencies(jaka_driver
   action_msgs
   control_msgs
 )
-ament_target_dependencies(sdk_test
-  rclcpp
-  std_msgs
-  geometry_msgs
-  sensor_msgs
-  jaka_msgs
-  action_msgs
-)
 ament_target_dependencies(client
   rclcpp
   std_msgs
@@ -68,72 +58,34 @@ ament_target_dependencies(client
   action_msgs
   control_msgs
 )
-ament_target_dependencies(servoj_demo
-  rclcpp
-  std_msgs
-  geometry_msgs
-  sensor_msgs
-  jaka_msgs
-  action_msgs
-)
 
-# For including directories in ROS 2
-target_include_directories(jaka_driver
-  PUBLIC
-    include
-  PRIVATE
-    ${ament_INCLUDE_DIRS}
-)
+# The SDK 2.3.4 headers are shared by the two Linux builds.
+if(CMAKE_LIBRARY_ARCHITECTURE STREQUAL "aarch64-linux-gnu")
+  set(sdk_library "${CMAKE_CURRENT_SOURCE_DIR}/lib/aarch64-linux-gnu/libjakaAPI.so")
+elseif(CMAKE_LIBRARY_ARCHITECTURE STREQUAL "x86_64-linux-gnu")
+  set(sdk_library "${CMAKE_CURRENT_SOURCE_DIR}/lib/libjakaAPI.so")
+else()
+  message(FATAL_ERROR "Unsupported JAKA SDK target: ${CMAKE_LIBRARY_ARCHITECTURE}")
+endif()
 
-target_include_directories(client
-  PUBLIC
-    include
-  PRIVATE
-    ${ament_INCLUDE_DIRS}
-)
-
-target_include_directories(sdk_test
-  PUBLIC
-    include
-  PRIVATE
-    ${ament_INCLUDE_DIRS}
-)
-
-target_include_directories(servoj_demo
-  PUBLIC
-    include
-  PRIVATE
-    ${ament_INCLUDE_DIRS}
-)
-
-
-
-# Specify where to find external libraries
-set(LIBRARY_DIR ${CMAKE_CURRENT_SOURCE_DIR}/lib)
-
-# Add the directory to the search path
-link_directories(${LIBRARY_DIR})
-
-# Find the library and link it properly
-target_link_libraries(jaka_driver ${LIBRARY_DIR}/libjakaAPI.so nlohmann_json::nlohmann_json)
-target_link_libraries(sdk_test ${LIBRARY_DIR}/libjakaAPI.so)
-target_link_libraries(client ${LIBRARY_DIR}/libjakaAPI.so)
-target_link_libraries(servoj_demo ${LIBRARY_DIR}/libjakaAPI.so)
+foreach(target jaka_driver client)
+  target_include_directories(${target} PRIVATE include)
+  target_link_libraries(${target} "${sdk_library}")
+endforeach()
+target_link_libraries(jaka_driver nlohmann_json::nlohmann_json)
 
 # Keep the SDK private to this package, including in merged installs.
-set_target_properties(jaka_driver sdk_test client servoj_demo PROPERTIES
+set_target_properties(jaka_driver client PROPERTIES
   INSTALL_RPATH "$ORIGIN"
 )
-install(FILES "${LIBRARY_DIR}/libjakaAPI.so"
+install(FILES "${sdk_library}"
   DESTINATION lib/${PROJECT_NAME}
 )
 
 # Install executables
 install(TARGETS
   jaka_driver
-  sdk_test
   client
-  servoj_demo
   DESTINATION lib/${PROJECT_NAME}
 )
 

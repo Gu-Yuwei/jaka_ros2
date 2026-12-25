@@ -361,7 +361,6 @@ void stop_move_callback(
     }
 
     int ret = robot.motion_abort();
-
     switch(ret)
     {
         case 0:
@@ -1286,7 +1285,6 @@ void disable_robot_callback(
         return;
     }
 
-    // Stop current motion before disabling.
     robot.motion_abort();
     robot.servo_move_enable(FALSE);
 
@@ -1381,7 +1379,7 @@ void publish_telemetry(jaka_driver::TrajectoryServer &server, chrono::millisecon
                 publish_positions(frame);
                 if (!light_topic) publish_robot_state(frame);
             }
-            if (frame.powered) server.publish_feedback(frame);
+            if (frame.powered) server.publish_feedback();
         }
         catch (const std::exception &e)
         {
@@ -1391,7 +1389,7 @@ void publish_telemetry(jaka_driver::TrajectoryServer &server, chrono::millisecon
     }
 }
 
-int main(int argc, char *argv[])
+int main(int argc, char *argv[]) try
 {
 
     setlocale(LC_ALL, "");
@@ -1476,6 +1474,7 @@ int main(int argc, char *argv[])
     auto power_off_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/power_off", sdk_session.when_idle(&power_off_callback), rmw_qos_profile_services_default, sdk_callback_group);
     auto logout_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/logout", sdk_session.when_idle(&logout_callback), rmw_qos_profile_services_default, sdk_callback_group);
 
+    jaka_driver::TrajectoryServer trajectory_server(*node, sdk_session, controller_status);
     if (node->declare_parameter<bool>("auto_login", true)) {
         std_srvs::srv::Trigger::Response result;
         login_sdk(result);
@@ -1487,7 +1486,6 @@ int main(int argc, char *argv[])
     const auto topic_period = chrono::milliseconds(light_topic ? period : 100);
     RCLCPP_INFO(node->get_logger(), "Port 10000 measured feedback, topic period %ld ms",
                 static_cast<long>(topic_period.count()));
-    jaka_driver::TrajectoryServer trajectory_server(*node, sdk_session, controller_status);
     thread conn_state_thread(publish_telemetry, std::ref(trajectory_server), topic_period);
 
     RCLCPP_INFO(rclcpp::get_logger("rclcpp"), "start");
@@ -1510,4 +1508,8 @@ int main(int argc, char *argv[])
     }
 
     return 0;
+} catch (const std::invalid_argument &e) {
+    RCLCPP_FATAL(rclcpp::get_logger("jaka_driver"), "%s", e.what());
+    rclcpp::shutdown();
+    return 1;
 }

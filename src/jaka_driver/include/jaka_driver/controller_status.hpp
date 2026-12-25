@@ -5,7 +5,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <exception>
-#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -30,7 +29,6 @@ struct ControllerFrame {
 class ControllerStatus {
  public:
   using Clock = ControllerFrame::Clock;
-  using Observer = std::function<bool(const Joints &, Clock::time_point, bool)>;
 
   ~ControllerStatus();
   void start(const std::string &ip);
@@ -39,9 +37,9 @@ class ControllerStatus {
 
   // A fault is latched for the current goal, even across a reconnect.
   Joints begin();
+  std::string local_ip();
   Joints preflight();
-  void observe(Observer observer);
-  bool check();
+  void check();
   void end();
 
  private:
@@ -54,10 +52,9 @@ class ControllerStatus {
   std::mutex mutex_;
   std::condition_variable updated_;
   ControllerFrame latest_;
+  std::string local_ip_;
   Clock::time_point watching_since_{};
   size_t frames_ = 0;
-  Observer observer_;
   std::exception_ptr failure_;
-  bool settled_ = false;
 };
 }  // namespace jaka_driver
