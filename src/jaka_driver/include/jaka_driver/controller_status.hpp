@@ -25,7 +25,7 @@ struct ControllerFrame {
   void require_ready() const;
 };
 
-// One read-only connection per SDK login. Only the receiver touches the socket.
+// One read-only connection per login. Only the receiver touches the socket.
 // Consumers take a copy of the latest frame before doing any ROS work.
 class ControllerStatus {
  public:

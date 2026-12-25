@@ -1,35 +1,11 @@
-#include "rclcpp/rclcpp.hpp"
-#include "std_msgs/msg/string.hpp"
-#include "std_srvs/srv/empty.hpp"
-#include "std_srvs/srv/set_bool.hpp"
-#include "geometry_msgs/msg/twist_stamped.hpp"
-#include "sensor_msgs/msg/joint_state.hpp"
+#include <rclcpp/rclcpp.hpp>
+#include <cstdlib>
+#include <iostream>
+#include <thread>
+#include <jaka_msgs/srv/servo_move_enable.hpp>
+#include <jaka_msgs/srv/servo_move.hpp>
 
-#include "Eigen/Dense"
-#include "Eigen/Core"
-#include "Eigen/Geometry"
-#include "Eigen/StdVector"
-
-#include "jaka_msgs/msg/robot_msg.hpp"
-#include "jaka_msgs/srv/move.hpp"
-#include "jaka_msgs/srv/servo_move_enable.hpp"
-#include "jaka_msgs/srv/servo_move.hpp"
-#include "jaka_msgs/srv/set_user_frame.hpp"
-#include "jaka_msgs/srv/set_tcp_frame.hpp"
-#include "jaka_msgs/srv/set_payload.hpp"
-#include "jaka_msgs/srv/set_collision.hpp"
-#include "jaka_msgs/srv/clear_error.hpp"
-
-#include "jaka_driver/JAKAZuRobot.h"
-#include "jaka_driver/jkerr.h"
-#include "jaka_driver/jktypes.h"
-#include "jaka_driver/conversion.h"
-
-#include <string>
 using namespace std;
-
-BOOL in_pos;
-JAKAZuRobot robot;
 
 int main(int argc, char *argv[])
 {
@@ -55,7 +31,8 @@ int main(int argc, char *argv[])
     enable_state->enable = true;
     auto future_enable = servo_move_enable_client->async_send_request(enable_state);
 
-    if (rclcpp::spin_until_future_complete(node, future_enable) == rclcpp::FutureReturnCode::SUCCESS)
+    if (rclcpp::spin_until_future_complete(node, future_enable) == rclcpp::FutureReturnCode::SUCCESS &&
+        future_enable.get()->ret == 1)
     {
         RCLCPP_INFO(rclcpp::get_logger("client_test"), "Servo mode enabled!");
     }
@@ -74,22 +51,34 @@ int main(int argc, char *argv[])
         servo_pose->pose.push_back(pose[i]);
     } 
 
+    bool ok = true;
     for (int i = 0; i < 200; i++)
     {
         auto future_servo_j = servo_j_client->async_send_request(servo_pose);
         if (rclcpp::spin_until_future_complete(node, future_servo_j) == rclcpp::FutureReturnCode::SUCCESS) {
-            auto result = future_servo_j.get();  // Wait for the result
+            auto result = future_servo_j.get();
+            if (result->ret != 1) {
+                RCLCPP_ERROR(node->get_logger(), "%s", result->message.c_str());
+                ok = false;
+                break;
+            }  // Wait for the result
             cout << "Servo move attempt: " << i + 1 << " - ret " << result->ret << ", " << result->message << endl;
         }
         else
         {
             RCLCPP_ERROR(rclcpp::get_logger("client_test"), "Failed to execute servo move on attempt %d", (i+1));
-            return 1;
+            ok = false;
+            break;
         }
     }
-    
-    this_thread::sleep_for(chrono::seconds(1));
 
+    enable_state->enable = false;
+    auto disable = servo_move_enable_client->async_send_request(enable_state);
+    if (rclcpp::spin_until_future_complete(node, disable) != rclcpp::FutureReturnCode::SUCCESS ||
+        disable.get()->ret != 1) {
+        RCLCPP_ERROR(node->get_logger(), "Servo exit unconfirmed");
+        ok = false;
+    }
     rclcpp::shutdown();
-    return 0;
+    return ok ? 0 : 1;
 }

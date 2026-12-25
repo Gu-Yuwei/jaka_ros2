@@ -1,1113 +1,504 @@
-#include "rclcpp/rclcpp.hpp"
-#include "std_msgs/msg/string.hpp"
-#include "std_srvs/srv/empty.hpp"
-#include "std_srvs/srv/set_bool.hpp"
-#include "std_srvs/srv/trigger.hpp"
+#include <Eigen/Geometry>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <type_traits>
+
 #include "geometry_msgs/msg/twist_stamped.hpp"
-#include "sensor_msgs/msg/joint_state.hpp"
-
-#include "Eigen/Dense"
-#include "Eigen/Core"
-#include "Eigen/Geometry"
-#include "Eigen/StdVector"
-
+#include "jaka_driver/trajectory_server.hpp"
 #include "jaka_msgs/msg/robot_msg.hpp"
-#include "jaka_msgs/srv/move.hpp"
-#include "jaka_msgs/srv/servo_move_enable.hpp"
-#include "jaka_msgs/srv/servo_move.hpp"
-#include "jaka_msgs/srv/set_user_frame.hpp"
-#include "jaka_msgs/srv/set_tcp_frame.hpp"
-#include "jaka_msgs/srv/set_payload.hpp"
-#include "jaka_msgs/srv/set_collision.hpp"
-#include "jaka_msgs/srv/set_io.hpp"
-#include "jaka_msgs/srv/get_io.hpp"
+#include "jaka_msgs/srv/disable_force_control.hpp"
 #include "jaka_msgs/srv/get_fk.hpp"
+#include "jaka_msgs/srv/get_ft_ctrl_config.hpp"
+#include "jaka_msgs/srv/get_ft_ctrl_frame.hpp"
+#include "jaka_msgs/srv/get_ft_ctrl_mode.hpp"
 #include "jaka_msgs/srv/get_ik.hpp"
-#include "jaka_msgs/srv/clear_error.hpp"
+#include "jaka_msgs/srv/get_io.hpp"
+#include "jaka_msgs/srv/get_torque_sensor_comm.hpp"
 #include "jaka_msgs/srv/get_torque_sensor_data.hpp"
 #include "jaka_msgs/srv/get_torque_sensor_mode.hpp"
-#include "jaka_msgs/srv/set_torque_sensor_mode.hpp"
-#include "jaka_msgs/srv/get_torque_sensor_comm.hpp"
-#include "jaka_msgs/srv/set_torque_sensor_comm.hpp"
-#include "jaka_msgs/srv/get_ft_ctrl_mode.hpp"
-#include "jaka_msgs/srv/set_ft_ctrl_mode.hpp"
-#include "jaka_msgs/srv/get_ft_ctrl_config.hpp"
+#include "jaka_msgs/srv/move.hpp"
+#include "jaka_msgs/srv/servo_move.hpp"
+#include "jaka_msgs/srv/servo_move_enable.hpp"
+#include "jaka_msgs/srv/set_collision.hpp"
 #include "jaka_msgs/srv/set_ft_ctrl_config.hpp"
-#include "jaka_msgs/srv/get_ft_ctrl_frame.hpp"
 #include "jaka_msgs/srv/set_ft_ctrl_frame.hpp"
-#include "jaka_msgs/srv/disable_force_control.hpp"
+#include "jaka_msgs/srv/set_ft_ctrl_mode.hpp"
+#include "jaka_msgs/srv/set_io.hpp"
+#include "jaka_msgs/srv/set_payload.hpp"
+#include "jaka_msgs/srv/set_tcp_frame.hpp"
+#include "jaka_msgs/srv/set_torque_sensor_comm.hpp"
+#include "jaka_msgs/srv/set_torque_sensor_mode.hpp"
+#include "jaka_msgs/srv/set_user_frame.hpp"
+#include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/joint_state.hpp"
+#include "std_srvs/srv/set_bool.hpp"
+#include "std_srvs/srv/trigger.hpp"
 
-#include "jaka_driver/JAKAZuRobot.h"
-#include "jaka_driver/jkerr.h"
-#include "jaka_driver/jktypes.h"
-#include "jaka_driver/conversion.h"
+namespace jaka_driver {
+namespace {
+using namespace std::chrono_literals;
+using namespace jaka_msgs::srv;
+using Trigger = std_srvs::srv::Trigger;
+using SetBool = std_srvs::srv::SetBool;
+using Lock = std::unique_lock<std::mutex>;
 
-#include "jaka_driver/trajectory_server.hpp"
-
-#include <string>
-#include <map>
-#include <algorithm>
-#include <chrono>
-#include <thread>
-#include <atomic>
-#include <mutex>
-#include <cmath>
-using namespace std;
-
-//Define variable: the direction that was sent down the last time the jog was called
-std::atomic<int> jog_index_last = -1; 
-//Define variable: number of calls to jog
-std::atomic<int> jog_count = 0;
-//Define variable: save the number of jog calls
-std::atomic<int> jog_count_temp = 0;
-JAKAZuRobot robot;
-//SDK interface return status
-map<int, string>mapErr = {
-    {2,"ERR_FUCTION_CALL_ERROR"},
-    {-1,"ERR_INVALID_HANDLER"},
-    {-2,"ERR_INVALID_PARAMETER"},
-    {-3,"ERR_COMMUNICATION_ERR"},
-    {-4,"ERR_KINE_INVERSE_ERR"},
-    {-5,"ERR_EMERGENCY_PRESSED"},
-    {-6,"ERR_NOT_POWERED"},
-    {-7,"ERR_NOT_ENABLED"},
-    {-8,"ERR_DISABLE_SERVOMODE"},
-    {-9,"ERR_NOT_OFF_ENABLE"},
-    {-10,"ERR_PROGRAM_IS_RUNNING"},
-    {-11,"ERR_CANNOT_OPEN_FILE"},
-    {-12,"ERR_MOTION_ABNORMAL"}
-};
-
-std::string robot_ip = "10.5.5.100";
-std::atomic<bool> sdk_logged_in{false};
-std::mutex session_mutex;
-jaka_driver::Session sdk_session(robot, sdk_logged_in, session_mutex, jog_count);
-bool light_topic = false;  // Fixed at startup.
-jaka_driver::ControllerStatus controller_status;
-
-// Declare publishers
-rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr tool_position_pub;
-rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_position_pub;
-rclcpp::Publisher<jaka_msgs::msg::RobotMsg>::SharedPtr robot_state_pub;
-
-bool linear_move_callback(const shared_ptr<jaka_msgs::srv::Move::Request> request,
-    shared_ptr<jaka_msgs::srv::Move::Response> response)
-{
-    if (request->pose.size() < 6)
-    {
-        response->ret = 0;
-        response->message = "Six Cartesian pose values are required";
-        return false;
-    }
-    CartesianPose end_pose;
-    double speed = static_cast<double>(request->mvvelo);
-    double accel = static_cast<double>(request->mvacc);
-    double tol = 0.5;
-    // Rpy rpy;
-    OptionalCond *option_cond = nullptr;
-    end_pose.tran.x = request->pose[0];
-    end_pose.tran.y = request->pose[1];
-    end_pose.tran.z = request->pose[2];
-    Eigen::Vector3d Angaxis = {request->pose[3], request->pose[4], request->pose[5]};
-    RotMatrix Rot = Angaxis2Rot(Angaxis);
-    robot.rot_matrix_to_rpy(&Rot, &(end_pose.rpy));
-    
-    // Eigen::AngleAxisd rotation_vector(Angaxis.norm(), Angaxis.normalized());
-    // auto rpy = rotation_vector.matrix().eulerAngles(0, 1, 2);
-    // end_pose.rpy.rx = rpy.x();
-    // end_pose.rpy.ry = rpy.y();
-    // end_pose.rpy.rz = rpy.z();
-    
-    int ret = robot.linear_move(&end_pose, MoveMode::ABS, TRUE, speed, accel, tol, option_cond);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "linear_move has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-
-    return true;
-
+void require(bool valid, const std::string &message) {
+  if (!valid) throw std::runtime_error(message);
 }
 
-bool joint_move_callback(const shared_ptr<jaka_msgs::srv::Move::Request> request,
-    shared_ptr<jaka_msgs::srv::Move::Response> response)
-{
-    if (request->pose.size() < 6)
-    {
-        response->ret = 0;
-        response->message = "Six joint positions are required";
-        return false;
-    }
-    JointValue joint_pose;
-    joint_pose.jVal[0] = request->pose[0];
-    joint_pose.jVal[1] = request->pose[1];
-    joint_pose.jVal[2] = request->pose[2];
-    joint_pose.jVal[3] = request->pose[3];
-    joint_pose.jVal[4] = request->pose[4]; 
-    joint_pose.jVal[5] = request->pose[5];
-    double speed = static_cast<double>(request->mvvelo);
-    double accel = static_cast<double>(request->mvacc);
-    double tol = 0.5;
-    OptionalCond *option_cond = nullptr;
-
-    int ret = robot.joint_move(&joint_pose, MoveMode::ABS, true, speed, accel, tol, option_cond);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "joint_move has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
+Values pose(const std::vector<float> &input) {
+  require(input.size() == 6, "Expected six pose values");
+  Values result;
+  for (size_t j = 0; j < 6; ++j) {
+    require(std::isfinite(input[j]), "Non-finite pose");
+    result[j] = input[j];
+  }
+  return result;
 }
 
-bool jog_callback(const shared_ptr<jaka_msgs::srv::Move::Request> request,
-    shared_ptr<jaka_msgs::srv::Move::Response> response)
-{
-    // 1. Initialization parameters
-    double move_velocity = 0;
-    CoordType coord_type = COORD_JOINT;
-    
-    // 2. Select index   mapping the index and velocity
-    //request.index 如果是关节空间   就是  0+,0-,1+,1-,2+,2-,3+,3-,4+,4-,5+,5-
-    //request.index 如果是笛卡尔空间 就是x+,x-,y+,y-,z+,z-,rx+,rx-,ry+,ry-,rz+,rz-
-    float index_temp = static_cast<float>(request->index) / 2 + 0.1;
-    int index = static_cast<int>(index_temp);
-    
-    // 3. Select coordinates
-    switch (request->coord_mode)
-    {
-        case 0:
-            //coordinate system of joints
-            coord_type = COORD_JOINT; 
-            //Joint Movement Velocity (rad/s)
-            move_velocity = request->mvacc;       
-            break;
-        case 1:
-            //Base coordinate system (Cartesian space)
-            coord_type = COORD_BASE;
-            //movement speed (mm/s)
-            move_velocity = request->mvacc;  
-            break;
-        case 2:
-            //Tool coordinate system (Cartesian space)
-		    coord_type = COORD_TOOL;
-            //movement speed (mm/s)
-            move_velocity = request->mvacc;
-            break; 
-        default:
-            RCLCPP_INFO(rclcpp::get_logger("jog_callback"), "Coordinate system input error, please re-enter");
-            response->ret = 0;
-            response->message = "Invalid coordinate mode";
-            return false;
+// MoveL and frame setters use rotation vectors in the existing ROS API.
+// FK, IK and ServoP use roll/pitch/yaw. Both use millimetres for translation.
+Values frame_pose(const std::vector<float> &input) {
+  auto v = pose(input);
+  const Eigen::Vector3d axis(v[3], v[4], v[5]);
+  if (axis.norm() > 0) {
+    const auto r = Eigen::AngleAxisd(axis.norm(), axis.normalized()).toRotationMatrix();
+    const double planar = std::hypot(r(0, 0), r(1, 0));
+    v[3] = planar < 1e-10 ? 0 : std::atan2(r(2, 1), r(2, 2));
+    v[4] = std::atan2(-r(2, 0), planar);
+    v[5] = planar < 1e-10 ? std::atan2(-r(0, 1), r(1, 1)) : std::atan2(r(1, 0), r(0, 0));
+  }
+  return degrees(v, 3);
+}
+
+Json io_address(int type, int index, const std::string &signal) {
+  require(type >= 0 && type <= 2 && index >= 0, "Invalid IO type or index");
+  require(signal == "digital" || signal == "analog", "Expected digital or analog");
+  return {{"type", type}, {"index", index + 1}};
+}
+
+class Driver {
+ public:
+  explicit Driver(rclcpp::Node &node) : node_(node), trajectory_(node_, session_, status_) {
+    ip_ = node_.declare_parameter<std::string>("ip", "10.5.5.100");
+    light_ = node_.declare_parameter<bool>("light_topic", false);
+    const int period = node_.declare_parameter<int>("tcp_period_ms", 20);
+    require(!light_ || (period >= 1 && period <= 1000), "tcp_period_ms must be 1..1000");
+    period_ = std::chrono::milliseconds(light_ ? period : 100);
+    joint_position_pub = node_.create_publisher<sensor_msgs::msg::JointState>("~/joint_position", 10);
+    tool_position_pub = node_.create_publisher<geometry_msgs::msg::TwistStamped>("~/tool_position", 10);
+    if (!light_)
+      robot_state_pub = node_.create_publisher<jaka_msgs::msg::RobotMsg>("~/robot_states", 10);
+    commands_ = node_.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    interrupts_ = node_.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    lifecycle_services();
+    motion_services();
+    setup_services();
+    force_services();
+    jog_timer_ = node_.create_wall_timer(
+        100ms, [this] { check_jog(); }, commands_);
+
+    if (node_.declare_parameter<bool>("auto_login", true)) {
+      try {
+        login();
+      } catch (const std::exception &e) {
+        RCLCPP_WARN(node_.get_logger(), "Login failed: %s. Retry via ~/login", e.what());
+      }
     }
-    // 4. Determine the direction of velocity 
-    //Determine whether robot motion (articulated or Cartesian) is in a positive or negative direction
-    if (request->index < 0 || request->index > 11)
-    {
-        response->ret = 0;
-        response->message = "Invalid jog index";
-        return false;
-    }   
-    if(request->index & 1)
-    {
-        move_velocity = -move_velocity;
+    telemetry_ = std::thread(&Driver::publish_telemetry, this);
+  }
+
+  ~Driver() {
+    closing_ = true;
+    trajectory_.shutdown();
+    if (telemetry_.joinable()) telemetry_.join();
+    status_.stop();
+    if (robot_.connected() && (session_.jogging || manual_servo_)) {
+      try {
+        robot_.stop();
+        if (manual_servo_) robot_.servo_mode(false);
+      } catch (const std::exception &e) {
+        RCLCPP_ERROR(node_.get_logger(), "Stop unconfirmed: %s", e.what());
+      }
     }
-    //5. Conducting jogging
-    if (jog_index_last != request->index)
-    {   
-        int ret = robot.motion_abort();
-        if (ret == 0)
-        {
-            int jog_state = robot.jog(index, CONTINUE, coord_type, move_velocity, 0);
-            switch(jog_state)
-            {
-                case 0:
-                    response->ret = 1;
-                    response->message = "Position is reached";
-                    break;
-                default:
-                    response->ret = jog_state;
-                    response->message = "error occurred:" + mapErr[jog_state];
-                    break;
-            }
+  }
+
+ private:
+  // Keep the ROS service types and success conventions of the existing driver.
+  // Only stop and disable can interrupt a blocking service or trajectory.
+  template <class Service, class Fn>
+  void add(const std::string &name, Fn fn, bool interrupt = false) {
+    using Req = typename Service::Request;
+    using Res = typename Service::Response;
+    auto cb = [this, name, fn, interrupt](std::shared_ptr<Req> req, std::shared_ptr<Res> res) {
+      try {
+        std::optional<Session::Interrupt> stop;
+        Lock guard(session_.command, std::defer_lock);
+        if (interrupt) {
+          stop.emplace(session_);
+        } else {
+          guard.lock();
+          require(!session_.active, "Trajectory active");
+          require(!session_.jogging || name == "jog" || !robot_.connected(), "Jog active");
         }
+        const auto generation = session_.stops.load();
+        Lock lock(session_.io);
+        require(interrupt || (!(generation % 2) && generation == session_.stops.load()),
+                "Interrupted by stop");
+        if constexpr (std::is_invocable_v<Fn, Req &, Res &, Lock &>)
+          fn(*req, *res, lock);
         else
-        {
-            response->ret = ret;
-            response->message = "error occurred:" + mapErr[ret];
-        }
-        jog_index_last = request->index;
+          fn(*req, *res);
+        if constexpr (std::is_same_v<Service, Trigger> || std::is_same_v<Service, SetBool>)
+          res->success = true;
+        else if constexpr (!std::is_same_v<Service, GetIO> && !std::is_same_v<Service, GetFK> &&
+                           !std::is_same_v<Service, GetIK>)
+          res->ret = 1;
+        res->message = name + " completed";
+      } catch (const std::exception &e) {
+        *res = Res{};
+        if constexpr (std::is_same_v<Service, GetIO>) res->value = -999999;
+        if constexpr (std::is_same_v<Service, GetFK>) res->cartesian_pose.assign(6, 9999);
+        if constexpr (std::is_same_v<Service, GetIK>) res->joint.assign(6, 9999);
+        res->message = name + ": " + e.what();
+        RCLCPP_WARN(node_.get_logger(), "%s", res->message.c_str());
+      }
+    };
+    services_.push_back(node_.create_service<Service>("~/" + name, cb, rmw_qos_profile_services_default,
+                                                      interrupt ? interrupts_ : commands_));
+  }
+
+  void login() {
+    if (robot_.connected()) {
+      robot_.call("get_version");
+      return;
     }
-    else
-    {
-        response->ret = 1;
-        response->message = "Robot is jogging";
-        RCLCPP_INFO(rclcpp::get_logger("jog_callback"), "Robot is jogging");
+    status_.stop();
+    robot_.connect(ip_);
+    try {
+      status_.start(ip_);
+    } catch (...) {
+      robot_.disconnect();
+      throw;
     }
-    jog_count.fetch_add(1);
-    return true;
-}
+    session_.jogging = false;
+    manual_servo_ = false;
+    RCLCPP_INFO(node_.get_logger(), "JAKA %s: commands on 10001, measured feedback on 10000",
+                ip_.c_str());
+  }
 
-bool servo_move_enable_callback(const shared_ptr<jaka_msgs::srv::ServoMoveEnable::Request> request,
-    shared_ptr<jaka_msgs::srv::ServoMoveEnable::Response> response)
-{
-    BOOL enable = request->enable;
-    int ret = robot.servo_move_enable(enable);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "servo_move_enable has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
+  // The controller acknowledges receipt before it completes some operations.
+  // Keep the command slot but release the socket between checks for stop/disable.
+  template <class Predicate>
+  void wait_for(Lock &lock, std::chrono::milliseconds timeout, Predicate complete) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto generation = session_.stops.load();
+    do {
+      lock.unlock();
+      std::this_thread::sleep_for(20ms);
+      lock.lock();
+      require(rclcpp::ok() && generation == session_.stops && !(generation % 2), "Interrupted");
+      if (complete()) return;
+    } while (std::chrono::steady_clock::now() < deadline);
+    throw std::runtime_error("Controller did not confirm completion in time");
+  }
 
-bool servo_p_callback(const shared_ptr<jaka_msgs::srv::ServoMove::Request> request,
-    shared_ptr<jaka_msgs::srv::ServoMove::Response> response)
-{
-    if (request->pose.size() < 6)
-    {
-        response->ret = 0;
-        response->message = "Six Cartesian pose values are required";
-        return false;
-    }
-    //speed * 0.008
-    CartesianPose cartesian_pose;
-    cartesian_pose.tran.x = request->pose[0];
-    cartesian_pose.tran.y = request->pose[1];
-    cartesian_pose.tran.z = request->pose[2];
-    cartesian_pose.rpy.rx = request->pose[3];
-    cartesian_pose.rpy.ry = request->pose[4];
-    cartesian_pose.rpy.rz = request->pose[5];
-    int ret = robot.servo_p(&cartesian_pose, MoveMode::INCR);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "Servo_p has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
+  void lifecycle_services() {
+    add<Trigger>("login", [this](auto &, auto &) { login(); });
+    add<Trigger>("logout", [this](auto &, auto &) {
+      require(!manual_servo_ || !robot_.connected(), "Disable servo mode before logout");
+      robot_.disconnect();
+      status_.stop();
+    });
+    add<Trigger>("power_on", [this](auto &, auto &, Lock &lock) {
+      robot_.call("power_on", Json::object(), 10s);
+      wait_for(lock, 10s, [this] { return flag(robot_.call("get_robot_state"), "power"); });
+    });
+    add<Trigger>("power_off", [this](auto &, auto &, Lock &lock) {
+      robot_.call("power_off", Json::object(), 10s);
+      wait_for(lock, 10s, [this] { return !flag(robot_.call("get_robot_state"), "power"); });
+      manual_servo_ = false;
+    });
+    add<Trigger>("enable_robot", [this](auto &, auto &, Lock &lock) {
+      robot_.call("enable_robot", Json::object(), 5s);
+      wait_for(lock, 5s, [this] { return flag(robot_.call("get_robot_state"), "enable"); });
+      robot_.call("set_servo_move_filter", {{"filter_type", 5}, {"mmf_max_buf", 15}, {"mmf_kp", 0.03}});
+    });
+    add<Trigger>(
+        "disable_robot",
+        [this](auto &, auto &) {
+          // Try disable even when a preceding stop was rejected by the controller.
+          try {
+            robot_.stop();
+          } catch (const std::exception &e) {
+            RCLCPP_WARN(node_.get_logger(), "Stop unconfirmed: %s", e.what());
+          }
+          try {
+            robot_.servo_mode(false);
+          } catch (const std::exception &e) {
+            RCLCPP_WARN(node_.get_logger(), "Servo exit unconfirmed: %s", e.what());
+          }
+          robot_.call("disable_robot", Json::object(), 5s);
+          session_.jogging = false;
+          manual_servo_ = false;
+        },
+        true);
+    add<Trigger>(
+        "stop_move",
+        [this](auto &, auto &) {
+          robot_.stop();
+          session_.jogging = false;
+        },
+        true);
+  }
 
-bool servo_j_callback(const shared_ptr<jaka_msgs::srv::ServoMove::Request> request,
-    shared_ptr<jaka_msgs::srv::ServoMove::Response> response)
-{
-    if (request->pose.size() < 6)
-    {
-        response->ret = 0;
-        response->message = "Six joint positions are required";
-        return false;
-    }
-    JointValue joint_pose;
-    joint_pose.jVal[0] = request->pose[0];
-    joint_pose.jVal[1] = request->pose[1];
-    joint_pose.jVal[2] = request->pose[2];
-    joint_pose.jVal[3] = request->pose[3];
-    joint_pose.jVal[4] = request->pose[4];
-    joint_pose.jVal[5] = request->pose[5];
-    int ret = robot.servo_j(&joint_pose, MoveMode::INCR);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "Servo_j has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
-
-void stop_move_callback(
-    const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response)
-{
-    jaka_driver::Session::Interrupt interrupt(sdk_session);
-    //Initialize jog related parameters
-    jog_count.store(0);
-    jog_count_temp.store(0);
-    jog_index_last.store(-1);
-
-    std::lock_guard<std::mutex> lock(session_mutex);
-    if (!sdk_logged_in.load())
-    {
-        RCLCPP_WARN(rclcpp::get_logger("stop_move_callback"), "SDK is not logged in");
-        response->success = false;
-        response->message = "SDK is not logged in";
-        return;
-    }
-
-    int ret = robot.motion_abort();
-
-    switch(ret)
-    {
-        case 0:
-            RCLCPP_INFO(rclcpp::get_logger("stop_move_callback"), "stop_move has been executed");
-            response->success = true;
-            response->message = "stop_move has been executed";
-            break;
-        default:
-            RCLCPP_ERROR(rclcpp::get_logger("stop_move_callback"), "error occurred: %s", mapErr[ret].c_str());
-            response->success = false;
-            response->message = "error occurred: " + mapErr[ret];
-            return;
-    }
-    return;
-}
-
-bool set_toolFrame_callback(const shared_ptr<jaka_msgs::srv::SetTcpFrame::Request> request,
-    shared_ptr<jaka_msgs::srv::SetTcpFrame::Response> response)
-{
-    if (request->pose.size() < 6)
-    {
-        response->ret = 0;
-        response->message = "Six Cartesian pose values are required";
-        return false;
-    }
-    CartesianPose tool_frame;
-    int tool_frame_id = request->tool_num;
-    tool_frame.tran.x = request->pose[0];
-    tool_frame.tran.y = request->pose[1];
-    tool_frame.tran.z = request->pose[2];
-    Eigen::Vector3d Angaxis = {request->pose[3],request->pose[4],request->pose[5]};
-    RotMatrix Rot = Angaxis2Rot(Angaxis);
-    robot.rot_matrix_to_rpy(&Rot, &(tool_frame.rpy));
-    // Eigen::AngleAxisd rotation_vector(Angaxis.norm(), Angaxis.normalized());
-    // auto rpy = rotation_vector.matrix().eulerAngles(0, 1, 2);
-    // tool_frame.rpy.rx = rpy.x();
-    // tool_frame.rpy.ry = rpy.y();
-    // tool_frame.rpy.rz = rpy.z();
-
-    int ret = robot.set_tool_data(tool_frame_id, &tool_frame, "ToolCoord");
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "set_toolFrame has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
-
-bool set_userFrame_callback(const shared_ptr<jaka_msgs::srv::SetUserFrame::Request> request,
-    shared_ptr<jaka_msgs::srv::SetUserFrame::Response> response)
-{
-    if (request->pose.size() < 6)
-    {
-        response->ret = 0;
-        response->message = "Six Cartesian pose values are required";
-        return false;
-    }
-    CartesianPose user_frame;
-    int user_frame_id = request->user_num; 
-    user_frame.tran.x = request->pose[0];
-    user_frame.tran.y = request->pose[1];
-    user_frame.tran.z = request->pose[2];
-    Eigen::Vector3d Angaxis = {request->pose[3],request->pose[4],request->pose[5]};
-    RotMatrix Rot = Angaxis2Rot(Angaxis);
-    robot.rot_matrix_to_rpy(&Rot, &(user_frame.rpy));
-    // Eigen::AngleAxisd rotation_vector(Angaxis.norm(), Angaxis.normalized());
-    // auto rpy = rotation_vector.matrix().eulerAngles(0, 1, 2);
-    // user_frame.rpy.rx = rpy.x();
-    // user_frame.rpy.ry = rpy.y();
-    // user_frame.rpy.rz = rpy.z();
-    int ret = robot.set_user_frame_data(user_frame_id, &user_frame, "BaseCoord");
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "set_userFrame has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
-
-bool set_payload_callback(const shared_ptr<jaka_msgs::srv::SetPayload::Request> request,
-    shared_ptr<jaka_msgs::srv::SetPayload::Response> response)
-{
-    PayLoad payload;
-    int tool_id = request->tool_num;
-
-    payload.centroid.x = request->xc;
-    payload.centroid.y = request->yc;
-    payload.centroid.z = request->zc;
-    payload.mass = request->mass;
-
-    robot.set_tool_id(tool_id);
-    int ret = robot.set_payload(&payload);
-
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "set_payload has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-
-    return true;
-}
-
-bool drag_mode_callback(const shared_ptr<std_srvs::srv::SetBool::Request> request,
-    shared_ptr<std_srvs::srv::SetBool::Response> response)
-{
-    int ret = robot.drag_mode_enable(request->data);
-    switch(ret)
-    {
-        case 0:
-            response->success = 1;
-            response->message = "drag_mode has been executed";
-            break;
-        default:
-            response->success = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-
-    return true;
-
-}
-
-bool set_collisionLevel_callback(const shared_ptr<jaka_msgs::srv::SetCollision::Request> request,
-    shared_ptr<jaka_msgs::srv::SetCollision::Response> response)
-{
-    int collision_level;
-    if(request->is_enable == 0)
-    {
-        collision_level = 0;
-    }
-    else
-    {
-        if(request->value <= 25)
-        {
-            collision_level = 1;
-        }
-        else if(request->value <= 50)
-        {
-            collision_level = 2;
-        }
-        else if(request->value <= 75)
-        {
-            collision_level = 3;
-        }
-        else if(request->value <=100)
-        {
-            collision_level = 4;
-        }
+  void move(const Move::Request &r, bool joint, Lock &lock) {
+    require(std::isfinite(r.mvvelo) && r.mvvelo > 0 && std::isfinite(r.mvacc) && r.mvacc > 0,
+            "Speed and acceleration must be positive and finite");
+    const double scale = joint ? deg_per_rad : 1.;
+    const auto target = joint ? degrees(pose(r.pose)) : frame_pose(r.pose);
+    const auto generation = session_.stops.load();
+    robot_.require_ready(true);
+    require(!(generation % 2) && generation == session_.stops, "Interrupted");
+    robot_.call(joint ? "joint_move" : "moveL", {{"relFlag", 0},
+                                                 {joint ? "jointPosition" : "cartPosition", target},
+                                                 {"speed", scale * r.mvvelo},
+                                                 {"accel", scale * r.mvacc},
+                                                 {"tol", 0.5}});
+    try {
+      int settled = 0;
+      wait_for(lock, 120s, [&] {
+        if (!robot_.idle())
+          settled = 0;
         else
-        {
-            collision_level = 5;
-        }
+          ++settled;
+        return settled >= 2;
+      });
+      robot_.require_ready(false);
+    } catch (...) {
+      if (robot_.connected() && session_.stops == generation) robot_.stop();
+      throw;
     }
-    int ret = robot.set_collision_level(collision_level);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "Collision level" + to_string(collision_level) + " has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
+  }
 
+  void check_jog() {
+    if (!session_.jogging || jog_stop_failed_) return;
+    std::lock_guard<std::mutex> guard(session_.command);
+    std::lock_guard<std::mutex> lock(session_.io);
+    if (!session_.jogging || std::chrono::steady_clock::now() < jog_until_) return;
+    try {
+      robot_.call("jog", {{"jog_mode", 0}, {"coord_map", jog_coord_}, {"jnum", jog_index_ / 2}});
+      session_.jogging = false;
+    } catch (const std::exception &e) {
+      RCLCPP_ERROR(node_.get_logger(), "Jog stop unconfirmed: %s", e.what());
+      try {
+        robot_.stop();
+        session_.jogging = false;
+      } catch (const std::exception &failure) {
+        RCLCPP_ERROR(node_.get_logger(), "Stop unconfirmed, check controller: %s", failure.what());
+        jog_stop_failed_ = true;
+      }
     }
-    return true;
-}
+  }
 
-bool set_io_callback(const shared_ptr<jaka_msgs::srv::SetIO::Request> request,
-    shared_ptr<jaka_msgs::srv::SetIO::Response> response)
-{   
-    IOType type;
-    int ret;
-    switch(request->type)
-    {
-        case 0:
-            type = IO_CABINET;
-            break;
-        case 1:
-            type = IO_TOOL;
-            break;
-        case 2:
-            type = IO_EXTEND;
-            break;
-        default:
-            response->ret = 0;
-            response->message = "Invalid IO type";
-            return false;
-    }
-    float value = request->value;
-    string signal = request->signal;
-    int index = request->index;
-    if(signal == "digital")
-    {      
-        BOOL digital_value;
-        if(value)
-        {
-            digital_value = TRUE;
-        }
-        else
-        {
-            digital_value = FALSE;
-        }
-        ret = robot.set_digital_output(type, index, digital_value);
-    }
-    else if(signal == "analog")
-    {
-        ret = robot.set_analog_output(type, index, value);
-    }
-    else
-    {
-        response->ret = 0;
-        response->message = "Invalid signal type";
-        return false;
-    }
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "set IO has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
+  void motion_services() {
+    add<Move>("joint_move", [this](auto &r, auto &, Lock &lock) { move(r, true, lock); });
+    add<Move>("linear_move", [this](auto &r, auto &, Lock &lock) { move(r, false, lock); });
+    add<Move>("jog", [this](auto &r, auto &) {
+      require(r.coord_mode >= 0 && r.coord_mode <= 2 && r.index >= 0 && r.index <= 11 &&
+                  std::isfinite(r.mvacc) && r.mvacc > 0,
+              "Invalid jog axis, frame or speed");
+      require(!jog_stop_failed_ || !session_.jogging, "Previous jog stop unconfirmed");
+      const int coord = r.coord_mode == 0 ? 1 : r.coord_mode == 1 ? 0 : 2;
+      const double speed = r.mvacc * (coord == 1 ? deg_per_rad : 1.) * (r.index % 2 ? -1 : 1);
+      if (!session_.jogging || jog_coord_ != coord || jog_index_ != r.index || jog_speed_ != speed) {
+        robot_.stop();
+        session_.jogging = false;
+        require(session_.stops % 2 == 0, "Interrupted");
+        robot_.call("jog",
+                    {{"jog_mode", 1}, {"coord_map", coord}, {"jnum", r.index / 2}, {"jogvel", speed}});
+        jog_index_ = r.index;
+        jog_coord_ = coord;
+        jog_speed_ = speed;
+        jog_stop_failed_ = false;
+        session_.jogging = true;
+      }
+      jog_until_ = std::chrono::steady_clock::now() + 3s;
+    });
+    add<ServoMoveEnable>("servo_move_enable", [this](auto &r, auto &) {
+      robot_.servo_mode(r.enable);
+      manual_servo_ = r.enable;
+    });
+    add<ServoMove>("servo_j", [this](auto &r, auto &) { robot_.servo_j(pose(r.pose), true); });
+    add<ServoMove>("servo_p", [this](auto &r, auto &) {
+      robot_.call("servo_p",
+                  {{"relFlag", 1}, {"catPosition", degrees(pose(r.pose), 3)}, {"stepNum", 1}}, 40ms);
+    });
+  }
 
-bool get_io_callback(const shared_ptr<jaka_msgs::srv::GetIO::Request> request,
-    shared_ptr<jaka_msgs::srv::GetIO::Response> response)
-{   
-    IOType type;
-    int ret;
-    BOOL digital_result;
-    float analog_result;
-    switch(request->type)
-    {
-        case 0:
-            type = IO_CABINET;
-            break;
-        case 1:
-            type = IO_TOOL;
-            break;
-        case 2:
-            type = IO_EXTEND;
-            break;
-        default:
-            response->value = -999999;
-            response->message = "Invalid IO type";
-            return false;  // Add return if an invalid type is requested
-    }
-    string signal = request->signal;
-    int index = request->index;
-    int path = request->path;
-    if(signal == "digital")
-    {       
-        if(path == 0)
-        {
-            ret = robot.get_digital_input(type, index, &digital_result);
-        }
-        else if(path == 1)
-        {
-            ret = robot.get_digital_output(type, index, &digital_result);
-        }
-        else
-        {
-            response->value = -999999;
-            response->message = "Invalid path value";
-            return false;  // Ensure return for invalid path
-        }
-        switch(ret)
-        {
-            case 0:
-                response->value = float(digital_result);
-                response->message = "get IO has been executed";
-                break;
-            default:
-                response->value = -999999;
-                response->message = "error occurred:" + mapErr[ret];
-        }
-        return true;
-    }
-    else if(signal == "analog")
-    {
-        if(path == 0)
-        {
-            ret = robot.get_analog_input(type, index, &analog_result);
-        }
-        else if(path == 1)
-        {
-            ret = robot.get_analog_output(type, index, &analog_result);
-        }
-        else
-        {
-            response->value = -999999;
-            response->message = "Invalid path value";
-            return false;  // Ensure return for invalid path
-        }
-        switch(ret)
-        {
-            case 0:
-                response->value = analog_result;
-                response->message = "get IO has been executed";
-                break;
-            default:
-                response->value = -999999;
-                response->message = "error occurred:" + mapErr[ret];
+  void setup_services() {
+    add<SetTcpFrame>("set_toolframe", [this](auto &r, auto &) {
+      robot_.call("set_tool_offsets",
+                  {{"tooloffset", frame_pose(r.pose)}, {"id", r.tool_num}, {"name", "ToolCoord"}});
+    });
+    add<SetUserFrame>("set_userframe", [this](auto &r, auto &) {
+      robot_.call("set_user_offsets",
+                  {{"userffset", frame_pose(r.pose)}, {"id", r.user_num}, {"name", "BaseCoord"}});
+    });
+    add<SetPayload>("set_payload", [this](auto &r, auto &, Lock &lock) {
+      require(std::isfinite(r.mass) && r.mass >= 0 && std::isfinite(r.xc) && std::isfinite(r.yc) &&
+                  std::isfinite(r.zc),
+              "Invalid payload");
+      robot_.call("set_tool_id", {{"tool_id", r.tool_num}});
+      wait_for(lock, 1s,
+               [&] { return integer(robot_.call("get_curr_tool_id").at("id")) == r.tool_num; });
+      robot_.call("set_payload", {{"mass", r.mass}, {"centroid", {r.xc, r.yc, r.zc}}});
+      wait_for(lock, 1s, [&] {
+        const auto data = robot_.call("get_payload");
+        const auto &center = data.at("centroid");
+        return center.is_array() && center.size() == 3 &&
+               std::abs(number(data.at("mass")) - r.mass) < 1e-4 &&
+               std::abs(number(center.at(0)) - r.xc) < 1e-3 &&
+               std::abs(number(center.at(1)) - r.yc) < 1e-3 &&
+               std::abs(number(center.at(2)) - r.zc) < 1e-3;
+      });
+    });
+    add<SetBool>("drag_move", [this](auto &r, auto &, Lock &lock) {
+      robot_.call("torque_control_enable", {{"enable_flag", int(r.data)}});
+      wait_for(lock, 1s, [&] { return flag(robot_.call("get_drag_status"), "status") == r.data; });
+    });
+    add<SetCollision>("set_collisionlevel", [this](auto &r, auto &, Lock &lock) {
+      const int level = !r.is_enable     ? 0
+                        : r.value <= 25  ? 1
+                        : r.value <= 50  ? 2
+                        : r.value <= 75  ? 3
+                        : r.value <= 100 ? 4
+                                         : 5;
+      robot_.call("set_clsn_sensitivity", {{"sensitivityVal", level}});
+      wait_for(lock, 1s, [&] {
+        return integer(robot_.call("get_clsn_sensitivity").at("sensitivityLevel")) == level;
+      });
+    });
+    add<SetIO>("set_io", [this](auto &r, auto &, Lock &lock) {
+      const auto addr = io_address(r.type, r.index, r.signal);
+      require(std::isfinite(r.value), "Invalid IO value");
+      auto params = addr;
+      const bool digital = r.signal == "digital";
+      if (digital)
+        params["value"] = int(r.value != 0);
+      else
+        params["value"] = r.value;
+      robot_.call("set_" + r.signal + "_output", params);
+      wait_for(lock, 1s, [&] {
+        auto reply = robot_.call("get_" + r.signal + "_output", addr);
+        return digital ? flag(reply, "value") == (r.value != 0)
+                       : std::abs(number(reply.at("value")) - r.value) < 1e-4;
+      });
+    });
+    add<GetIO>("get_io", [this](auto &r, auto &out) {
+      require(r.path == 0 || r.path == 1, "Invalid IO path");
+      auto reply = robot_.call("get_" + r.signal + (r.path == 0 ? "_input" : "_output"),
+                               io_address(r.type, r.index, r.signal));
+      out.value = r.signal == "digital" ? flag(reply, "value") : number(reply.at("value"));
+    });
+    add<GetFK>("get_fk", [this](auto &r, auto &out) {
+      auto reply = robot_.call("kine_forward", {{"jointPosition", degrees(pose(r.joint))}});
+      auto values = six(reply.at("cartPosition"));
+      for (int i = 3; i < 6; ++i) values[i] /= deg_per_rad;
+      out.cartesian_pose.assign(values.begin(), values.end());
+    });
+    add<GetIK>("get_ik", [this](auto &r, auto &out) {
+      auto reply = robot_.call("kine_inverse", {{"jointPosition", degrees(pose(r.ref_joint))},
+                                                {"cartPosition", degrees(pose(r.cartesian_pose), 3)}});
+      for (const auto q : six(reply.at("jointPosition"))) out.joint.push_back(q / deg_per_rad);
+    });
+  }
 
-        }
-    return true;
-    }
-    else 
-    {
-        // Handle case where signal is neither "digital" nor "analog"
-        response->value = -999999;
-        response->message = "Invalid signal type";
-        return false;  // Return false if invalid signal
-    }
-    // This part is redundant but is here to prevent reaching the end without a return
-    return true;
-    
-}
+  void force_services() {
+    add<GetTorqueSensorData>("get_torque_sensor_data", [this](auto &r, auto &out) {
+      require(r.type >= 1 && r.type <= 3, "Expected sensor type 1..3");
+      const auto reply = robot_.call("get_torque_sensor_data", {{"type", r.type}});
+      out.sensor_status = integer(reply.at("status"));
+      out.sensor_error_code = integer(reply.at("errcode"));
+      out.wrench = six(reply.at("data"));
+    });
+    add<GetTorqueSensorMode>("get_torque_sensor_mode", [this](auto &, auto &out) {
+      out.sensor_mode = integer(robot_.call("get_torque_sensor_mode").at("sensor_mode"));
+    });
+    add<SetTorqueSensorMode>("set_torque_sensor_mode", [this](auto &r, auto &) {
+      require(r.sensor_mode == 0 || r.sensor_mode == 1, "Expected mode 0 or 1");
+      robot_.call("set_torque_sensor_mode", {{"sensor_mode", r.sensor_mode}});
+    });
+    add<GetTorqueSensorComm>("get_torque_sensor_comm", [this](auto &, auto &out) {
+      const auto reply = robot_.call("get_torque_sensor_comm");
+      out.type = integer(reply.at("type"));
+      out.ip_addr = reply.at("ip_addr").get<std::string>();
+      out.port = integer(reply.at("port"));
+    });
+    add<SetTorqueSensorComm>("set_torque_sensor_comm", [this](auto &r, auto &) {
+      require(
+          r.type == 1 || (r.type == 0 && !r.ip_addr.empty() &&
+                          r.ip_addr.find('\0') == std::string::npos && r.port >= 1 && r.port <= 65535),
+          "Invalid sensor connection");
+      robot_.call("set_torque_sensor_comm",
+                  {{"type", r.type}, {"ip_addr", r.ip_addr}, {"port", r.port}});
+    });
+    add<GetFtCtrlMode>("get_ft_ctrl_mode", [this](auto &, auto &out) {
+      out.enable = integer(robot_.call("get_cst_force_ctrl_stat").at("cst_force_ctrl_stat")) != 0;
+    });
+    add<SetFtCtrlMode>("set_ft_ctrl_mode", [this](auto &r, auto &, Lock &lock) {
+      robot_.call("enable_cst_force_ctrl", {{"enable_flag", int(r.enable)}});
+      if (!r.enable) robot_.call("disable_force_control");
+      wait_for(lock, 1s, [&] {
+        return (integer(robot_.call("get_cst_force_ctrl_stat").at("cst_force_ctrl_stat")) != 0) ==
+               r.enable;
+      });
+    });
+    add<GetFtCtrlConfig>("get_ft_ctrl_config", [this](auto &, auto &out) {
+      const auto reply = robot_.call("get_cst_force_ctrl_config");
+      const auto &axes = reply.at("force_ctrl_config");
+      require(axes.is_array() && axes.size() == 6, "Expected six force control axes");
+      for (size_t i = 0; i < 6; ++i) {
+        const auto &a = axes.at(i);
+        require(a.is_array() && (a.size() == 4 || a.size() == 5), "Invalid force control axis");
+        out.axis[i] = i;
+        out.opt[i] = integer(a.at(0));
+        out.ft_user[i] = number(a.at(1));
+        out.ft_rebound[i] = number(a.at(2));
+        out.ft_constant[i] = number(a.at(3));
+        out.ft_normal_track[i] = a.size() == 5 ? integer(a.at(4)) : 0;
+      }
+    });
+    add<SetFtCtrlConfig>("set_ft_ctrl_config", [this](auto &r, auto &) {
+      require(r.axis >= 0 && r.axis < 6 && (r.opt == 0 || r.opt == 1) && r.ft_normal_track == 0 &&
+                  std::isfinite(r.ft_user) && std::isfinite(r.ft_rebound) &&
+                  std::isfinite(r.ft_constant),
+              "Invalid force control parameters");
+      robot_.call("set_cst_force_ctrl_config", {{"axis", r.axis},
+                                                {"opt", r.opt},
+                                                {"ftDamping", r.ft_user},
+                                                {"ftReboundFK", r.ft_rebound},
+                                                {"ftConstant", r.ft_constant},
+                                                {"ftNnormalTrack", 0}});
+    });
+    add<GetFtCtrlFrame>("get_ft_ctrl_frame", [this](auto &, auto &out) {
+      out.ft_frame = integer(robot_.call("get_cst_force_ctrl_frame").at("cstForceFrame"));
+    });
+    add<SetFtCtrlFrame>("set_ft_ctrl_frame", [this](auto &r, auto &) {
+      require(r.ft_frame == 0 || r.ft_frame == 1, "Expected frame 0 or 1");
+      robot_.call("set_cst_force_ctrl_frame", {{"cstForceFrame", r.ft_frame}});
+    });
+    add<DisableForceControl>("disable_force_control",
+                             [this](auto &, auto &) { robot_.call("disable_force_control"); });
+  }
 
-bool get_fk_callback(const shared_ptr<jaka_msgs::srv::GetFK::Request> request,
-    shared_ptr<jaka_msgs::srv::GetFK::Response> response)
-{
-    if (request->joint.size() < 6)
-    {
-        response->message = "Six joint values are required";
-        return false;
-    }
-    JointValue joint_pose;
-    CartesianPose cartesian_pose;
-    for(int i = 0; i < 6; i++)
-    {
-        joint_pose.jVal[i] = request->joint[i];
-    }
-    int ret = robot.kine_forward(&joint_pose, &cartesian_pose);
-    switch(ret)
-    {
-        case 0:
-            response->cartesian_pose.push_back(cartesian_pose.tran.x);
-            response->cartesian_pose.push_back(cartesian_pose.tran.y);
-            response->cartesian_pose.push_back(cartesian_pose.tran.z);
-            response->cartesian_pose.push_back(cartesian_pose.rpy.rx);
-            response->cartesian_pose.push_back(cartesian_pose.rpy.ry);
-            response->cartesian_pose.push_back(cartesian_pose.rpy.rz);
-            response->message = "get FK has been executed";
-            break;
-        default:
-            float pose_init[6] = {9999.0, 9999.0, 9999.0, 9999.0, 9999.0, 9999.0};
-            for(int i = 0; i < 6; i++)
-            {
-                response->cartesian_pose.push_back(pose_init[i]);
-            }
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-
-}
-
-bool get_ik_callback(const shared_ptr<jaka_msgs::srv::GetIK::Request> request,
-    shared_ptr<jaka_msgs::srv::GetIK::Response> response)
-{
-    if (request->ref_joint.size() < 6)
-    {
-        response->message = "Six reference joint values are required";
-        return false;
-    }
-
-    if (request->cartesian_pose.size() < 6)
-    {
-        response->message = "Six Cartesian pose values are required";
-        return false;
-    }
-    JointValue joint_pose;
-    JointValue ref_joint;
-    CartesianPose cartesian_pose;
-    for(int i = 0; i < 6; i++)
-    {
-        ref_joint.jVal[i] = request->ref_joint[i];
-
-    }
-    cartesian_pose.tran.x = request->cartesian_pose[0];
-    cartesian_pose.tran.y = request->cartesian_pose[1];
-    cartesian_pose.tran.z = request->cartesian_pose[2];
-    cartesian_pose.rpy.rx = request->cartesian_pose[3];
-    cartesian_pose.rpy.ry = request->cartesian_pose[4];
-    cartesian_pose.rpy.rz = request->cartesian_pose[5];
-    int ret = robot.kine_inverse(&ref_joint, &cartesian_pose, &joint_pose);
-    switch(ret)
-    {
-        case 0:
-            for(int i = 0; i < 6; i++)
-            {
-                response->joint.push_back(joint_pose.jVal[i]);
-            }
-            response->message = "get IK has been executed";
-            break;
-        default:
-            float joint_init[6] = {9999.0, 9999.0, 9999.0, 9999.0, 9999.0, 9999.0};
-            for(int i = 0; i < 6; i++)
-            {
-                response->joint.push_back(joint_init[i]);
-            }
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-
-}
-
-/*
-bool clear_error_callback(const shared_ptr<jaka_msgs::srv::ClearError::Request> request,
-    shared_ptr<jaka_msgs::srv::ClearError::Response> response)
-{
-
-    return true;
-}
-*/
-
-bool get_torque_sensor_data_callback(
-    const shared_ptr<jaka_msgs::srv::GetTorqueSensorData::Request> request,
-    shared_ptr<jaka_msgs::srv::GetTorqueSensorData::Response> response)
-{
-    // The API documents 1..3; TorqueDataType in jktypes.h instead uses 0..2.
-    if (request->type < 1 || request->type > 3)
-    {
-        response->ret = 0;
-        response->message = "type must be 1, 2, or 3";
-        return false;
-    }
-    TorqSensorData data{};
-    int ret = robot.get_torque_sensor_data(request->type, &data);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "get_torque_sensor_data has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    response->sensor_status = data.status;
-    response->sensor_error_code = data.errorCode;
-    response->wrench = {data.data.fx, data.data.fy, data.data.fz,
-                       data.data.tx, data.data.ty, data.data.tz};
-    return true;
-}
-
-bool get_torque_sensor_mode_callback(
-    const shared_ptr<jaka_msgs::srv::GetTorqueSensorMode::Request>,
-    shared_ptr<jaka_msgs::srv::GetTorqueSensorMode::Response> response)
-{
-    int mode = 0;
-    int ret = robot.get_torque_sensor_mode(&mode);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "get_torque_sensor_mode has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    response->sensor_mode = mode;
-    return true;
-}
-
-bool set_torque_sensor_mode_callback(
-    const shared_ptr<jaka_msgs::srv::SetTorqueSensorMode::Request> request,
-    shared_ptr<jaka_msgs::srv::SetTorqueSensorMode::Response> response)
-{
-    if (request->sensor_mode != 0 && request->sensor_mode != 1)
-    {
-        response->ret = 0;
-        response->message = "sensor_mode must be 0 or 1";
-        return false;
-    }
-    int ret = robot.set_torque_sensor_mode(request->sensor_mode);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "set_torque_sensor_mode has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
-
-bool get_torque_sensor_comm_callback(
-    const shared_ptr<jaka_msgs::srv::GetTorqueSensorComm::Request>,
-    shared_ptr<jaka_msgs::srv::GetTorqueSensorComm::Response> response)
-{
-    int type = 0;
-    char ip_addr[64]{};
-    int port = 0;
-    int ret = robot.get_torque_sensor_comm(&type, ip_addr, &port);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "get_torque_sensor_comm has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    response->type = type;
-    response->ip_addr = ip_addr;
-    response->port = port;
-    return true;
-}
-
-bool set_torque_sensor_comm_callback(
-    const shared_ptr<jaka_msgs::srv::SetTorqueSensorComm::Request> request,
-    shared_ptr<jaka_msgs::srv::SetTorqueSensorComm::Response> response)
-{
-    if ((request->type != 0 && request->type != 1) ||
-        (request->type == 0 && (request->ip_addr.empty() ||
-         request->ip_addr.find('\0') != std::string::npos ||
-         request->port < 1 || request->port > 65535)))
-    {
-        response->ret = 0;
-        response->message = "type must be 0 or 1; TCP/IP requires an IP address and port 1..65535";
-        return false;
-    }
-    int ret = robot.set_torque_sensor_comm(
-        request->type, request->ip_addr.c_str(), request->port);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "set_torque_sensor_comm has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
-
-bool get_ft_ctrl_mode_callback(
-    const shared_ptr<jaka_msgs::srv::GetFtCtrlMode::Request>,
-    shared_ptr<jaka_msgs::srv::GetFtCtrlMode::Response> response)
-{
-    BOOL enable = FALSE;
-    int ret = robot.get_ft_ctrl_mode(&enable);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "get_ft_ctrl_mode has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    response->enable = (enable != FALSE);
-    return true;
-}
-
-bool set_ft_ctrl_mode_callback(
-    const shared_ptr<jaka_msgs::srv::SetFtCtrlMode::Request> request,
-    shared_ptr<jaka_msgs::srv::SetFtCtrlMode::Response> response)
-{
-    int ret = robot.set_ft_ctrl_mode(request->enable ? TRUE : FALSE);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "set_ft_ctrl_mode has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
-
-bool get_ft_ctrl_config_callback(
-    const shared_ptr<jaka_msgs::srv::GetFtCtrlConfig::Request>,
-    shared_ptr<jaka_msgs::srv::GetFtCtrlConfig::Response> response)
-{
-    RobotAdmitCtrl cfg{};
-    int ret = robot.get_ft_ctrl_config(&cfg);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "get_ft_ctrl_config has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    for (size_t i = 0; i < 6; ++i)
-    {
-        const auto &axis_cfg = cfg.admit_ctrl[i];
-        response->axis[i] = axis_cfg.axis;
-        response->opt[i] = axis_cfg.opt;
-        response->ft_user[i] = axis_cfg.ft_user;
-        response->ft_rebound[i] = axis_cfg.ft_rebound;
-        response->ft_constant[i] = axis_cfg.ft_constant;
-        response->ft_normal_track[i] = axis_cfg.ft_normal_track;
-    }
-    return true;
-}
-
-bool set_ft_ctrl_config_callback(
-    const shared_ptr<jaka_msgs::srv::SetFtCtrlConfig::Request> request,
-    shared_ptr<jaka_msgs::srv::SetFtCtrlConfig::Response> response)
-{
-    if (request->axis < 0 || request->axis > 5 ||
-        (request->opt != 0 && request->opt != 1) || request->ft_normal_track != 0 ||
-        !std::isfinite(request->ft_user) || !std::isfinite(request->ft_rebound) ||
-        !std::isfinite(request->ft_constant))
-    {
-        response->ret = 0;
-        response->message = "axis must be 0..5, opt 0 or 1, ft_normal_track 0, and values finite";
-        return false;
-    }
-    AdmitCtrlType cfg{};
-    cfg.axis = request->axis;
-    cfg.opt = request->opt;
-    cfg.ft_user = request->ft_user;
-    cfg.ft_rebound = request->ft_rebound;
-    cfg.ft_constant = request->ft_constant;
-    cfg.ft_normal_track = request->ft_normal_track;
-    int ret = robot.set_ft_ctrl_config(cfg);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "set_ft_ctrl_config has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
-
-bool get_ft_ctrl_frame_callback(
-    const shared_ptr<jaka_msgs::srv::GetFtCtrlFrame::Request>,
-    shared_ptr<jaka_msgs::srv::GetFtCtrlFrame::Response> response)
-{
-    FTFrameType frame = FTFrame_Tool;
-    int ret = robot.get_ft_ctrl_frame(&frame);
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "get_ft_ctrl_frame has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    response->ft_frame = static_cast<int>(frame);
-    return true;
-}
-
-bool set_ft_ctrl_frame_callback(
-    const shared_ptr<jaka_msgs::srv::SetFtCtrlFrame::Request> request,
-    shared_ptr<jaka_msgs::srv::SetFtCtrlFrame::Response> response)
-{
-    if (request->ft_frame != 0 && request->ft_frame != 1)
-    {
-        response->ret = 0;
-        response->message = "ft_frame must be 0 (tool) or 1 (world)";
-        return false;
-    }
-    int ret = robot.set_ft_ctrl_frame(
-        static_cast<FTFrameType>(request->ft_frame));
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "set_ft_ctrl_frame has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
-
-bool disable_force_control_callback(
-    const shared_ptr<jaka_msgs::srv::DisableForceControl::Request>,
-    shared_ptr<jaka_msgs::srv::DisableForceControl::Response> response)
-{
-    int ret = robot.disable_force_control();
-    switch(ret)
-    {
-        case 0:
-            response->ret = 1;
-            response->message = "disable_force_control has been executed";
-            break;
-        default:
-            response->ret = 0;
-            response->message = "error occurred:" + mapErr[ret];
-            return false;
-    }
-    return true;
-}
-
-void publish_positions(const jaka_driver::ControllerFrame &frame)
-{
+  void publish_positions(const jaka_driver::ControllerFrame &frame) {
     // Powered-off controllers can send placeholder all-zero joint angles.
     if (!frame.powered) return;
 
@@ -1127,387 +518,81 @@ void publish_positions(const jaka_driver::ControllerFrame &frame)
     tcp.twist.angular.z = frame.tcp[5];
     joint_position_pub->publish(joints);
     tool_position_pub->publish(tcp);
-}
+  }
 
-void publish_robot_state(const jaka_driver::ControllerFrame &frame)
-{
+  void publish_robot_state(const jaka_driver::ControllerFrame &frame) {
     jaka_msgs::msg::RobotMsg state;
     if (frame.estop)
-        state.motion_state = 2;
+      state.motion_state = 2;
     else if (!frame.error.empty())
-        state.motion_state = 4;
+      state.motion_state = 4;
     else if (frame.paused || frame.program == 2)
-        state.motion_state = 1;
+      state.motion_state = 1;
     else if (!frame.inpos || frame.program != 0 || frame.dragging)
-        state.motion_state = 3;
+      state.motion_state = 3;
     else
-        state.motion_state = 0;
+      state.motion_state = 0;
     state.power_state = frame.powered;
     state.servo_state = frame.enabled;
     state.collision_state = frame.protective_stop;
     robot_state_pub->publish(state);
-}
+  }
 
-void stop_jog_callback()
-{
-    std::lock_guard<std::mutex> guard(sdk_session.command);
-    if (sdk_session.active) return;
-    if (!sdk_logged_in.load())
-    {
-        jog_count.store(0);
-        jog_count_temp.store(0);
-        jog_index_last.store(-1);
-        return;
-    }
-    if (jog_count >= 1 && jog_count_temp.load() == jog_count.load())
-    {
-        robot.jog_stop(-1);
-        jog_count.store(0);
-        jog_count_temp.store(0);
-        jog_index_last.store(-1);
-        RCLCPP_INFO(rclcpp::get_logger("stop_jog_callback"), "jog stop");
-        
-    }
-    jog_count_temp.store(jog_count.load());
-}
-
-void login_sdk(std_srvs::srv::Trigger::Response &response)
-{
-    std::lock_guard<std::mutex> lock(session_mutex);
-
-    if (sdk_logged_in.load())
-    {
-        response.success = true;
-        response.message = "SDK is already logged in";
-        return;
-    }
-
-    int ret = robot.login_in(robot_ip.c_str(), false);
-
-    if (ret == 0)
-    {
-        controller_status.start(robot_ip);
-        sdk_logged_in.store(true);
-
-        response.success = true;
-        response.message = "login_in has been executed";
-    }
-    else
-    {
-        response.success = false;
-        response.message = "error occurred:" + mapErr[ret];
-    }
-}
-
-void login_callback(
-    const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response)
-{
-    login_sdk(*response);
-}
-
-void power_on_callback(
-    const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response)
-{
-    int ret;
-
-    {
-        std::lock_guard<std::mutex> lock(session_mutex);
-
-        if (!sdk_logged_in.load())
-        {
-            response->success = false;
-            response->message = "SDK is not logged in";
-            return;
+  void publish_telemetry() {
+    ControllerFrame frame;
+    auto due = std::chrono::steady_clock::time_point{};
+    while (rclcpp::ok() && !closing_) {
+      if (!status_.wait_next(frame) || !robot_.connected()) continue;
+      try {
+        if (frame.received >= due) {
+          due = frame.received >= due + period_ ? frame.received + period_ : due + period_;
+          publish_positions(frame);
+          if (!light_) publish_robot_state(frame);
         }
-
-        ret = robot.power_on();
+        if (frame.powered) trajectory_.publish_feedback(frame);
+      } catch (const std::exception &e) {
+        if (rclcpp::ok()) RCLCPP_WARN(node_.get_logger(), "Telemetry failed: %s", e.what());
+      }
     }
+  }
 
-    if (ret == 0)
-    {
-        rclcpp::sleep_for(chrono::seconds(8));
-        response->success = true;
-        response->message = "power_on has been executed";
-    }
-    else
-    {
-        response->success = false;
-        response->message = "error occurred:" + mapErr[ret];
-    }
-}
+  rclcpp::Node &node_;
+  Session session_;
+  CommandClient &robot_ = session_.robot;
+  ControllerStatus status_;
+  TrajectoryServer trajectory_;
+  std::string ip_;
+  bool light_{false}, manual_servo_{false};
+  int jog_index_{-1}, jog_coord_{-1};
+  double jog_speed_{};
+  bool jog_stop_failed_{false};
+  std::chrono::steady_clock::time_point jog_until_{};
+  std::chrono::milliseconds period_{};
+  rclcpp::CallbackGroup::SharedPtr commands_, interrupts_;
+  std::vector<rclcpp::ServiceBase::SharedPtr> services_;
+  rclcpp::TimerBase::SharedPtr jog_timer_;
+  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr tool_position_pub;
+  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_position_pub;
+  rclcpp::Publisher<jaka_msgs::msg::RobotMsg>::SharedPtr robot_state_pub;
+  std::atomic<bool> closing_{false};
+  std::thread telemetry_;
+};
+}  // namespace
+}  // namespace jaka_driver
 
-void enable_robot_callback(
-    const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response)
-{
-    int ret;
-
-    {
-        std::lock_guard<std::mutex> lock(session_mutex);
-
-        if (!sdk_logged_in.load())
-        {
-            response->success = false;
-            response->message = "SDK is not logged in";
-            return;
-        }
-
-        ret = robot.enable_robot();
-    }
-
-    if (ret == 0)
-    {
-        rclcpp::sleep_for(chrono::seconds(4));
-        robot.servo_speed_foresight(15, 0.03);
-
-        response->success = true;
-        response->message = "enable_robot has been executed";
-    }
-    else
-    {
-        response->success = false;
-        response->message = "error occurred:" + mapErr[ret];
-    }
-}
-
-void disable_robot_callback(
-    const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response)
-{
-    jaka_driver::Session::Interrupt interrupt(sdk_session);
-    std::lock_guard<std::mutex> lock(session_mutex);
-
-    if (!sdk_logged_in.load())
-    {
-        response->success = false;
-        response->message = "SDK is not logged in";
-        return;
-    }
-
-    // Stop current motion before disabling.
-    robot.motion_abort();
-    robot.servo_move_enable(FALSE);
-
-    int ret = robot.disable_robot();
-
-    if (ret == 0)
-    {
-        response->success = true;
-        response->message = "disable_robot has been executed";
-    }
-    else
-    {
-        response->success = false;
-        response->message = "error occurred:" + mapErr[ret];
-    }
-}
-
-void power_off_callback(
-    const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response)
-{
-    std::lock_guard<std::mutex> lock(session_mutex);
-
-    if (!sdk_logged_in.load())
-    {
-        response->success = false;
-        response->message = "SDK is not logged in";
-        return;
-    }
-
-    int ret = robot.power_off();
-
-    if (ret == 0)
-    {
-        response->success = true;
-        response->message = "power_off has been executed";
-    }
-    else
-    {
-        response->success = false;
-        response->message = "error occurred:" + mapErr[ret];
-    }
-}
-
-void logout_callback(
-    const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response)
-{
-    if (!sdk_logged_in.load())
-    {
-        response->success = true;
-        response->message = "SDK is already logged out";
-        return;
-    }
-
-    sdk_logged_in.store(false);
-
-    int ret;
-    {
-        std::lock_guard<std::mutex> lock(session_mutex);
-        ret = robot.login_out();
-    }
-
-    if (ret == 0)
-    {
-        controller_status.stop();
-        response->success = true;
-        response->message = "login_out has been executed";
-    }
-    else
-    {
-        sdk_logged_in.store(true);
-        response->success = false;
-        response->message = "error occurred:" + mapErr[ret];
-    }
-}
-
-void publish_telemetry(jaka_driver::TrajectoryServer &server, chrono::milliseconds period)
-{
-    jaka_driver::ControllerFrame frame;
-    auto due = chrono::steady_clock::time_point{};
-    while (rclcpp::ok())
-    {
-        if (!controller_status.wait_next(frame) || !sdk_logged_in.load()) continue;
-        try
-        {
-            if (frame.received >= due)
-            {
-                // Keep the requested cadence across irregular arrivals. Skip
-                // missed periods and never restamp or repeat a cached frame.
-                due = frame.received >= due + period ? frame.received + period : due + period;
-                publish_positions(frame);
-                if (!light_topic) publish_robot_state(frame);
-            }
-            if (frame.powered) server.publish_feedback(frame);
-        }
-        catch (const std::exception &e)
-        {
-            if (rclcpp::ok())
-                RCLCPP_WARN(rclcpp::get_logger("jaka_driver"), "Telemetry publish failed: %s", e.what());
-        }
-    }
-}
-
-int main(int argc, char *argv[])
-{
-
-    setlocale(LC_ALL, "");
-    rclcpp::init(argc, argv);
+int main(int argc, char **argv) {
+  rclcpp::init(argc, argv);
+  try {
     auto node = rclcpp::Node::make_shared("jaka_driver");
-    string default_ip = "10.5.5.100";
-    robot_ip = node->declare_parameter<std::string>("ip", default_ip);
-
-    // Blocking motion commands run in this group.
-    auto sdk_callback_group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-
-    // Interrupt services must run independently of blocking motion.
-    auto interrupt_callback_group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-
-    // Linear motion (in customized user coordinate system)
-    auto linear_move_service = node->create_service<jaka_msgs::srv::Move>("/jaka_driver/linear_move", sdk_session.when_idle(&linear_move_callback),  rmw_qos_profile_services_default, sdk_callback_group);
-    // Joint motion
-    auto joint_move_service = node->create_service<jaka_msgs::srv::Move>("/jaka_driver/joint_move", sdk_session.when_idle(&joint_move_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Jog motion
-    auto jog_service = node->create_service<jaka_msgs::srv::Move>("/jaka_driver/jog", sdk_session.when_idle(&jog_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Servo Position Control Mode Enable
-    auto servo_move_enable_service = node->create_service<jaka_msgs::srv::ServoMoveEnable>("/jaka_driver/servo_move_enable", sdk_session.when_idle(&servo_move_enable_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Servo-mode motion in Cartesian space
-    auto servo_p_service = node->create_service<jaka_msgs::srv::ServoMove>("/jaka_driver/servo_p", sdk_session.when_idle(&servo_p_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Joint space servo mode motion
-    auto servo_j_service = node->create_service<jaka_msgs::srv::ServoMove>("/jaka_driver/servo_j", sdk_session.when_idle(&servo_j_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // stop motion
-    auto stop_move_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/stop_move", &stop_move_callback, rmw_qos_profile_services_default, interrupt_callback_group);
-    // Setting tcp parameters
-    auto set_toolframe_service = node->create_service<jaka_msgs::srv::SetTcpFrame>("/jaka_driver/set_toolframe", sdk_session.when_idle(&set_toolFrame_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Setting user coordinate system parameters
-    auto set_userframe_service = node->create_service<jaka_msgs::srv::SetUserFrame>("/jaka_driver/set_userframe", sdk_session.when_idle(&set_userFrame_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Set the center of gravity parameters of the robot arm load
-    auto set_payload_service = node->create_service<jaka_msgs::srv::SetPayload>("/jaka_driver/set_payload", sdk_session.when_idle(&set_payload_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Set free drive mode
-    auto drag_move_service = node->create_service<std_srvs::srv::SetBool>("/jaka_driver/drag_move", sdk_session.when_idle(&drag_mode_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Set collision sensitivity
-    auto set_collisionlevel_service = node->create_service<jaka_msgs::srv::SetCollision>("/jaka_driver/set_collisionlevel", sdk_session.when_idle(&set_collisionLevel_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Set IO
-    auto set_io_service = node->create_service<jaka_msgs::srv::SetIO>("jaka_driver/set_io",sdk_session.when_idle(&set_io_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Get IO
-    auto get_io_service = node->create_service<jaka_msgs::srv::GetIO>("jaka_driver/get_io",sdk_session.when_idle(&get_io_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // The positive solution
-    auto get_fk_service = node->create_service<jaka_msgs::srv::GetFK>("jaka_driver/get_fk", sdk_session.when_idle(&get_fk_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    // Find the inverse solution
-    auto get_ik_service = node->create_service<jaka_msgs::srv::GetIK>("jaka_driver/get_ik", sdk_session.when_idle(&get_ik_callback), rmw_qos_profile_services_default, sdk_callback_group);
-
-    // Force-sensor and force-control SDK services.
-    auto get_torque_sensor_data_service = node->create_service<jaka_msgs::srv::GetTorqueSensorData>("/jaka_driver/get_torque_sensor_data", sdk_session.when_idle(&get_torque_sensor_data_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto get_torque_sensor_mode_service = node->create_service<jaka_msgs::srv::GetTorqueSensorMode>("/jaka_driver/get_torque_sensor_mode", sdk_session.when_idle(&get_torque_sensor_mode_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto set_torque_sensor_mode_service = node->create_service<jaka_msgs::srv::SetTorqueSensorMode>("/jaka_driver/set_torque_sensor_mode", sdk_session.when_idle(&set_torque_sensor_mode_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto get_torque_sensor_comm_service = node->create_service<jaka_msgs::srv::GetTorqueSensorComm>("/jaka_driver/get_torque_sensor_comm", sdk_session.when_idle(&get_torque_sensor_comm_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto set_torque_sensor_comm_service = node->create_service<jaka_msgs::srv::SetTorqueSensorComm>("/jaka_driver/set_torque_sensor_comm", sdk_session.when_idle(&set_torque_sensor_comm_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto get_ft_ctrl_mode_service = node->create_service<jaka_msgs::srv::GetFtCtrlMode>("/jaka_driver/get_ft_ctrl_mode", sdk_session.when_idle(&get_ft_ctrl_mode_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto set_ft_ctrl_mode_service = node->create_service<jaka_msgs::srv::SetFtCtrlMode>("/jaka_driver/set_ft_ctrl_mode", sdk_session.when_idle(&set_ft_ctrl_mode_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto get_ft_ctrl_config_service = node->create_service<jaka_msgs::srv::GetFtCtrlConfig>("/jaka_driver/get_ft_ctrl_config", sdk_session.when_idle(&get_ft_ctrl_config_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto set_ft_ctrl_config_service = node->create_service<jaka_msgs::srv::SetFtCtrlConfig>("/jaka_driver/set_ft_ctrl_config", sdk_session.when_idle(&set_ft_ctrl_config_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto get_ft_ctrl_frame_service = node->create_service<jaka_msgs::srv::GetFtCtrlFrame>("/jaka_driver/get_ft_ctrl_frame", sdk_session.when_idle(&get_ft_ctrl_frame_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto set_ft_ctrl_frame_service = node->create_service<jaka_msgs::srv::SetFtCtrlFrame>("/jaka_driver/set_ft_ctrl_frame", sdk_session.when_idle(&set_ft_ctrl_frame_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto disable_force_control_service = node->create_service<jaka_msgs::srv::DisableForceControl>("/jaka_driver/disable_force_control", sdk_session.when_idle(&disable_force_control_callback), rmw_qos_profile_services_default, sdk_callback_group);
-
-    // End position pose status information reporting
-    tool_position_pub = node->create_publisher<geometry_msgs::msg::TwistStamped>("/jaka_driver/tool_position", 10);
-    // Joint status information reporting
-    joint_position_pub = node->create_publisher<sensor_msgs::msg::JointState>("/jaka_driver/joint_position", 10);
-    // Report robot event status information
-    light_topic = node->declare_parameter<bool>("light_topic", false);
-    const auto period = node->declare_parameter<int>("tcp_period_ms", 20);
-    if (light_topic && (period < 1 || period > 1000))
-        throw std::invalid_argument("tcp_period_ms must be 1..1000");
-    if (!light_topic)
-        robot_state_pub = node->create_publisher<jaka_msgs::msg::RobotMsg>("/jaka_driver/robot_states", 10);
-    
-    // Automatically stop robot jog and motion
-    auto stop_jog = node->create_wall_timer(chrono::seconds(3), stop_jog_callback, sdk_callback_group);
-
-    // Robot lifecycle management services
-    auto login_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/login", sdk_session.when_idle(&login_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto power_on_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/power_on", sdk_session.when_idle(&power_on_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto enable_robot_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/enable_robot", sdk_session.when_idle(&enable_robot_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto disable_robot_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/disable_robot", &disable_robot_callback, rmw_qos_profile_services_default, interrupt_callback_group);
-    auto power_off_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/power_off", sdk_session.when_idle(&power_off_callback), rmw_qos_profile_services_default, sdk_callback_group);
-    auto logout_service = node->create_service<std_srvs::srv::Trigger>("/jaka_driver/logout", sdk_session.when_idle(&logout_callback), rmw_qos_profile_services_default, sdk_callback_group);
-
-    if (node->declare_parameter<bool>("auto_login", true)) {
-        std_srvs::srv::Trigger::Response result;
-        login_sdk(result);
-        if (!result.success)
-            RCLCPP_WARN(node->get_logger(), "Login failed. Retry via /jaka_driver/login");
-        else
-            RCLCPP_INFO(node->get_logger(), "SDK login successful");
-    }
-    const auto topic_period = chrono::milliseconds(light_topic ? period : 100);
-    RCLCPP_INFO(node->get_logger(), "Port 10000 measured feedback, topic period %ld ms",
-                static_cast<long>(topic_period.count()));
-    jaka_driver::TrajectoryServer trajectory_server(*node, sdk_session, controller_status);
-    thread conn_state_thread(publish_telemetry, std::ref(trajectory_server), topic_period);
-
-    RCLCPP_INFO(rclcpp::get_logger("rclcpp"), "start");
-
-    // rclcpp::spin(node);
-    rclcpp::executors::MultiThreadedExecutor executor(
-        rclcpp::ExecutorOptions(),
-        3);
-
+    jaka_driver::Driver driver(*node);
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 3);
     executor.add_node(node);
     executor.spin();
-    trajectory_server.shutdown();
-    controller_status.stop();
-
+  } catch (const std::exception &e) {
+    RCLCPP_ERROR(rclcpp::get_logger("jaka_driver"), "%s", e.what());
     rclcpp::shutdown();
-
-     // Ensure thread is joined before shutting down the node
-    if (conn_state_thread.joinable()) {
-        conn_state_thread.join();
-    }
-
-    return 0;
+    return 1;
+  }
+  rclcpp::shutdown();
+  return 0;
 }

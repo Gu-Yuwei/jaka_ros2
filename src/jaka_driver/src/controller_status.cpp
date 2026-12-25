@@ -193,7 +193,7 @@ void ControllerStatus::accept(const ControllerFrame &frame, bool last_in_batch) 
   std::lock_guard<std::mutex> lock(mutex_);
   if (watching_since_ != Clock::time_point{} && frame.received >= watching_since_ && !failure_) {
     try {
-      // Check the gap before replacing latest_, even if the SDK call spanned
+      // Check the gap before replacing latest_, even if the command spanned
       // the timeout. Never let a good frame overwrite an earlier fault.
       const auto previous = frames_ ? latest_.received : watching_since_;
       if (Clock::now() - previous >= max_age)

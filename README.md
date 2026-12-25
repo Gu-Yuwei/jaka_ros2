@@ -1,10 +1,30 @@
-# Improved Features
+# JAKA ROS 2 TCP/IP driver
+
+The `arm-foxy` branch builds `jaka_driver` on ARM64/Foxy and x86-64/Humble without the JAKA SDK. Build only the driver and its message dependency. The separate MoveIt server still uses its own SDK.
+
+## Quick start on Xavier
+
+From the repository root in Bash, with ROS 2 Foxy installed, run
+
+```bash
+source /opt/ros/foxy/setup.bash
+sudo apt install nlohmann-json3-dev ros-foxy-control-msgs
+colcon build --packages-up-to jaka_driver --symlink-install
+source install/setup.bash
+ros2 launch jaka_driver robot_start.launch.py ip:=192.168.3.50 light_topic:=true
+```
+
+Replace `192.168.3.50` with the controller IPv4 address. For Zsh, use `setup.zsh`. For Humble, substitute `humble` for `foxy` in the setup and package names.
+
+Use **one** [TCP 10001](https://www.jaka.com/docs/documents/TCPIP172/en/tcpip.html) client. Stop any previous driver first. A connection failure or invalid reply ends the command session. Verify the robot has stopped before calling `/jaka_driver/login`. The driver never resends an interrupted move.
+
+Use a client with the same `control_msgs` action definition as the server. Foxy and Humble have different `FollowJointTrajectory` fields. For a first test, send the goal from the Xavier Foxy shell.
 
 ## Joint trajectory action
 
 Send the **entire trajectory in one goal**. The driver samples it every 8 ms and calls `servo_j(ABS)`.
 
-The action checks three fresh frames on TCP **10000** before enabling servo. During execution the 8 ms loop only sends SDK commands. A separate receiver checks controller flags and tracking error. A disconnect, missing field or 40 ms gap aborts the goal. Reconnecting never resumes a goal.
+The action checks three fresh frames on TCP **10000** before enabling servo. The 8 ms loop sends one absolute `servo_j` request to TCP **10001** and checks its reply each cycle. The standalone `/jaka_driver/servo_j` service takes incremental radians. A separate receiver checks controller flags and tracking error. A disconnect, missing field or 40 ms gap aborts the goal. Reconnecting never resumes a goal.
 
 | Goal field | What to send |
 | --- | --- |
@@ -18,7 +38,7 @@ The action checks three fresh frames on TCP **10000** before enabling servo. Dur
 **1. Check the start pose.** The robot must be enabled and stationary. The first point must match each measured joint within 0.002 rad by default. The driver does not move to the starting pose.
 
 ```bash
-ros2 topic echo /jaka_driver/joint_position --once
+ros2 topic echo /jaka_driver/joint_position
 ```
 
 **2. Send the goal.** This example moves J1 from 0 to 0.010 rad in 1 s, passing 0.005 rad at 0.5 s. J2–J6 stay fixed.
@@ -65,52 +85,10 @@ ros2 launch jaka_driver robot_start.launch.py ip:=<your-robot-ip> light_topic:=t
 
 Keep the [port 10000 fields](https://www.jaka.com/docs/documents/TCPIP172/en/tcpip.html) above plus `inpos`, `powered_on`, `enabled`, `emergency_stop`, `protective_stop`, `on_soft_limit`, `drag_status`, `paused`, `interp_state` and `errcode` enabled. Verify complete frames arrive less than 40 ms apart before running a trajectory.
 
----
----
+## Driver services
 
-# jaka_ros2 Package
+The following motion examples can move a powered, enabled robot. Check the target and workspace first.
 
-This project contains the source code for the **Jaka Robot Driver Package** in **ROS2** with **SDK version 2.2.2**. 
-
-## Quick Start
-Before installing and building the **jaka_ros2** package, ensure that your system is running **Ubuntu 22.04 (Jammy)** and **ROS 2 Humble** as the middleware framework for compatibility and stability.
-
-## Build Instructions
-
-### 1. Clone the repository
-
-#### a. Clone with HTTPS:
-```bash
-git clone https://github.com/JAKARobotics/jaka_ros2.git
-```
-
-#### b. Clone with SSH:
-```bash
-git clone git@github.com:JAKARobotics/jaka_ros2.git
-```
-
-### 2. Build the packages
-```bash
-cd <path-to-where-the-repository-is-cloned>/jaka_ros2
-sudo apt install nlohmann-json3-dev
-colcon build --symlink-install
-```
-
-### 3. Setup the terminal environment
-```bash
-echo "source <path-to-where-the-repository-is-cloned>/jaka_ros2/install/setup.bash" >> ~/.bashrc
-source ~/.bashrc
-```
-
-
-## Start the JAKA Driver Server and Call Functional Services
-### 1. Start the `jaka_driver` server passing the `<robot_ip>` parameter via the ros2 launch command
-```bash
-ros2 launch jaka_driver robot_start.launch.py ip:=<robot_ip>
-```
-
-### 2. Call various functional services with parameters through ros2 service call
-    
 #### a. Joint motion:
 ```bash
 ros2 service call /jaka_driver/joint_move jaka_msgs/srv/Move "{pose: [0.0, 1.57, -1.57, 1.57, 1.57, 0.0], has_ref: false, ref_joint: [0], mvvelo: 0.5, mvacc: 0.5, mvtime: 0.0, mvradii: 0.0, coord_mode: 0, index: 0}"

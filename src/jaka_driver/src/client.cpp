@@ -1,38 +1,9 @@
+#include <rclcpp/rclcpp.hpp>
 #include <cstdlib>
-#include <cstdio>
-
-#include "rclcpp/rclcpp.hpp"
-#include "std_msgs/msg/string.hpp"
-#include "std_srvs/srv/empty.hpp"
-#include "std_srvs/srv/set_bool.hpp"
-#include "geometry_msgs/msg/twist_stamped.hpp"
-#include "sensor_msgs/msg/joint_state.hpp"
-
-#include "jaka_msgs/msg/robot_msg.hpp"
-#include "jaka_msgs/srv/move.hpp"
-#include "jaka_msgs/srv/servo_move_enable.hpp"
-#include "jaka_msgs/srv/servo_move.hpp"
-#include "jaka_msgs/srv/set_user_frame.hpp"
-#include "jaka_msgs/srv/set_tcp_frame.hpp"
-#include "jaka_msgs/srv/set_payload.hpp"
-#include "jaka_msgs/srv/set_collision.hpp"
-#include "jaka_msgs/srv/set_io.hpp"
-#include "jaka_msgs/srv/get_io.hpp"
-#include "jaka_msgs/srv/clear_error.hpp"
-
-#include "jaka_driver/JAKAZuRobot.h"
-#include "jaka_driver/jkerr.h"
-#include "jaka_driver/jktypes.h"
-#include "jaka_driver/conversion.h"
-
-#include <action_msgs/msg/goal_status_array.hpp>
-#include <control_msgs/action/follow_joint_trajectory.hpp>
-#include <trajectory_msgs/msg/joint_trajectory.hpp>
-
-#include <string>
-#include <map>
-#include <chrono>
+#include <iostream>
 #include <thread>
+#include <jaka_msgs/srv/move.hpp>
+
 using namespace std;
 
 int main(int argc, char **argv)

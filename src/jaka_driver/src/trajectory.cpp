@@ -41,6 +41,16 @@ Joints tolerances(const std::vector<control_msgs::msg::JointTolerance> &input, d
   return result;
 }
 
+// Foxy control_msgs 2.x has only the single-DOF fields.
+template <typename Goal>
+auto check_extensions(const Goal &goal, int) -> decltype((void)goal.multi_dof_trajectory) {
+  require(goal.multi_dof_trajectory.points.empty() && goal.multi_dof_trajectory.joint_names.empty() &&
+              goal.component_path_tolerance.empty() && goal.component_goal_tolerance.empty(),
+          "Multi-DOF trajectories and component tolerances are unsupported");
+}
+template <typename Goal>
+void check_extensions(const Goal &, long) {}
+
 // Polynomial in local segment time, in seconds.
 struct Segment {
   double q, v, b, c;
@@ -78,9 +88,7 @@ Profile compile_trajectory(const Follow::Goal &goal, const Limits &limits) {
   const auto &points = traj.points;
   require(traj.joint_names.size() == 6, "Expected all six joint names");
   require(points.size() >= 2 && points.size() <= max_points, "Expected 2..7501 points");
-  require(goal.multi_dof_trajectory.points.empty() && goal.multi_dof_trajectory.joint_names.empty() &&
-              goal.component_path_tolerance.empty() && goal.component_goal_tolerance.empty(),
-          "Multi-DOF trajectories and component tolerances are unsupported");
+  check_extensions(goal, 0);
   std::array<size_t, 6> order{};
   std::array<bool, 6> seen{};
   for (size_t i = 0; i < 6; ++i) {
